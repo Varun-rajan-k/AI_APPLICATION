@@ -261,6 +261,6 @@ if uploaded_file is not None:
 
 else:
 
-    st.info(
+        st.info(
         "Upload a JPG, JPEG, PNG, BMP, or WEBP image to begin."
-    )MP, or WEBP image to begin.")
+    )
