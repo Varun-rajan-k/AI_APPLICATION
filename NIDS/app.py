@@ -1,6 +1,7 @@
 import streamlit as st
 import pandas as pd
 import joblib
+from pathlib import Path
 
 # Page configuration
 st.set_page_config(
@@ -16,7 +17,7 @@ st.write("Upload network traffic data to detect suspicious activity.")
 # Load trained model
 @st.cache_resource
 def load_model():
-    return joblib.load("nids_model.pkl")
+    return joblib.load(Path(__file__).parent / "nids_model.pkl")
 
 model = load_model()
 
