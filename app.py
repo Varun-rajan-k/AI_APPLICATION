@@ -7,7 +7,6 @@ home = st.Page(
     default=True
 )
 
-```python
 brain_mri = st.Page(
     "Brain_MRI/app.py",
     title="Brain MRI Tumor Detection",
@@ -21,7 +20,6 @@ nids = st.Page(
     icon="🛡️",
     url_path="nids"
 )
-```
 
 navigation = st.navigation([
     home,
