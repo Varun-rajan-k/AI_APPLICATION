@@ -1,27 +1,28 @@
 import streamlit as st
 
-st.set_page_config(
-    page_title="AI Application Hub",
-    page_icon="🤖",
-    layout="wide"
+home = st.Page(
+    "Home.py",
+    title="Home",
+    icon="🏠",
+    default=True
 )
 
-st.title("🤖 AI APPLICATION HUB")
-st.subheader("One Platform | Multiple AI Projects")
+brain_mri = st.Page(
+    "Brain_MRI/app.py",
+    title="Brain MRI Tumor Detection",
+    icon="🧠"
+)
 
-st.write("Welcome! Explore our Artificial Intelligence projects.")
+nids = st.Page(
+    "NIDS/app.py",
+    title="Network Intrusion Detection",
+    icon="🛡️"
+)
 
-st.divider()
+navigation = st.navigation([
+    home,
+    brain_mri,
+    nids
+])
 
-col1, col2 = st.columns(2)
-
-with col1:
-    st.header("🧠 Brain MRI Tumor Detection")
-    st.write("AI-powered brain MRI image classification.")
-
-with col2:
-    st.header("🛡️ Network Intrusion Detection")
-    st.write("Machine Learning-based network intrusion detection.")
-
-st.divider()
-st.success("Welcome to AI Application Hub!")
+navigation.run()
