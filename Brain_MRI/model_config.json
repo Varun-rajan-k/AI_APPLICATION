@@ -1,0 +1,21 @@
+{
+  "classes": [
+    "glioma",
+    "meningioma",
+    "notumor",
+    "pituitary"
+  ],
+  "image_size": 224,
+  "models": [
+    {
+      "backbone": "efficientnet_b0",
+      "checkpoint": "best_effnet_spatial.pt",
+      "weight": 0.55
+    },
+    {
+      "backbone": "resnet34",
+      "checkpoint": "best_resnet_spatial.pt",
+      "weight": 0.45
+    }
+  ]
+}
