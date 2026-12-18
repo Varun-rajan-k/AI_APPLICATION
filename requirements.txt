@@ -1,0 +1,10 @@
+streamlit
+torch
+torchvision
+numpy
+pandas
+Pillow
+opencv-python-headless
+huggingface-hub
+scikit-learn==1.7.2
+joblib
