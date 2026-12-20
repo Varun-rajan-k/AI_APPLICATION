@@ -1,18 +1,18 @@
-
 from pathlib import Path
 import json
+import sys
+
 import streamlit as st
 import numpy as np
 import torch
 from PIL import Image
 from huggingface_hub import hf_hub_download
 
-import sys
-from pathlib import Path
+HERE = Path(__file__).resolve().parent
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(HERE))
+
 import brain_mri_gate as gate
-
 st.set_page_config(page_title="BrainScan AI Pro", page_icon="🧠", layout="wide")
 st.title("🧠 BrainScan AI Pro")
 st.caption("Brain MRI input screening followed by a four-class research classifier.")
