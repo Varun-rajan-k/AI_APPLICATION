@@ -7,10 +7,10 @@ import torch
 from PIL import Image
 from huggingface_hub import hf_hub_download
 
-HERE = Path(__file__).resolve().parent
-ROOT = HERE.parent
 import sys
-sys.path.insert(0, str(HERE))
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import brain_mri_gate as gate
 
 st.set_page_config(page_title="BrainScan AI Pro", page_icon="🧠", layout="wide")
