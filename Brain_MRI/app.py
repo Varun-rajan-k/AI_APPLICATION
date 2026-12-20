@@ -1,151 +1,103 @@
+
+from pathlib import Path
 import json
-from pathlib import Path
-
-import cv2
-import numpy as np
 import streamlit as st
+import numpy as np
 import torch
-import torch.nn.functional as F
-from huggingface_hub import hf_hub_download
 from PIL import Image
+from huggingface_hub import hf_hub_download
 
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
 import sys
-from pathlib import Path
+sys.path.insert(0, str(HERE))
+import brain_mri_gate as gate
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-import brainscan_core as bc
-
-st.set_page_config(
-    page_title="BrainScan AI Pro",
-    page_icon="🧠",
-    layout="wide",
-)
-
-HF_REPO_ID = "Varun1129/Brain-MRI-Tumor-Detection"
-BASE_DIR = Path(__file__).resolve().parent
-CONFIG_PATH = BASE_DIR / "model_config.json"
-
+st.set_page_config(page_title="BrainScan AI Pro", page_icon="🧠", layout="wide")
 st.title("🧠 BrainScan AI Pro")
-st.caption("Brain MRI image classification using a two-model PyTorch ensemble.")
+st.caption("Brain MRI input screening followed by a four-class research classifier.")
+
+HF_REPO = "Varun1129/Brain-MRI-Tumor-Detection"
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
 @st.cache_resource
-def load_brainscan_models():
-    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-        config = json.load(f)
+def load_gate():
+    cfg_path = HERE / "brain_mri_gate_config.json"
+    ckpt_path = HERE / "brain_mri_gate.pt"
+    if not cfg_path.exists() or not ckpt_path.exists():
+        return None, None, None
+    cfg = json.loads(cfg_path.read_text())
+    model = gate.build_gate(pretrained=False)
+    state = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    model.load_state_dict(state)
+    model.to(DEVICE).eval()
+    return model, float(cfg.get("brain_mri_accept_threshold", 0.90)), cfg
 
-    device = torch.device("cpu")
-    loaded_models = []
-    ensemble_weights = []
+@st.cache_resource
+def load_tumor_models():
+    import brainscan_core as bc
+    cfg = json.loads((HERE / "model_config.json").read_text())
+    models_list, weights = [], []
+    for entry in cfg["models"]:
+        path = hf_hub_download(repo_id=HF_REPO, filename=entry["checkpoint"])
+        model = bc.BrainScanSpatialNet(entry["backbone"], num_classes=4, pretrained=False)
+        state = torch.load(path, map_location="cpu", weights_only=True)
+        model.load_state_dict(state)
+        model.to(DEVICE).eval()
+        models_list.append(model); weights.append(float(entry["weight"]))
+    return bc, models_list, weights, cfg
 
-    for model_info in config["models"]:
-        checkpoint_path = hf_hub_download(
-            repo_id=HF_REPO_ID,
-            filename=model_info["checkpoint"],
-        )
-
-        model = bc.BrainScanSpatialNet(
-            backbone_name=model_info["backbone"],
-            num_classes=len(config["classes"]),
-            pretrained=False,
-        )
-        state_dict = torch.load(
-            checkpoint_path,
-            map_location=device,
-            weights_only=True,
-        )
-        model.load_state_dict(state_dict)
-        model.to(device)
-        model.eval()
-
-        loaded_models.append(model)
-        ensemble_weights.append(float(model_info["weight"]))
-
-    return config, loaded_models, ensemble_weights, device
-
-
-try:
-    config, models_list, model_weights, device = load_brainscan_models()
-except Exception as exc:
-    st.error("The BrainScan AI Pro model could not be loaded.")
-    st.exception(exc)
+st.info("Upload a brain MRI image. The app checks the image type before tumor classification.")
+gate_model, gate_threshold, gate_cfg = load_gate()
+if gate_model is None:
+    st.error(
+        "Brain MRI screening is not configured yet. For safety, predictions are disabled. "
+        "Train the input-validation model, then add brain_mri_gate.pt and "
+        "brain_mri_gate_config.json to this folder."
+    )
     st.stop()
 
-uploaded_file = st.file_uploader(
-    "Upload a brain MRI image",
-    type=["jpg", "jpeg", "png", "bmp", "webp"],
-)
-
-if uploaded_file is not None:
-    try:
-        image = Image.open(uploaded_file).convert("RGB")
-        rgb_image = np.array(image, dtype=np.uint8)
-
-        left, right = st.columns([1, 1])
-        with left:
-            st.subheader("Uploaded MRI")
-            st.image(image, use_container_width=True)
-
-        with st.spinner("Analyzing MRI image..."):
-            result = bc.predict_spatial_tta(
-                models_list=models_list,
-                rgb_uint8=rgb_image,
-                image_size=int(config["image_size"]),
-                weights=model_weights,
-            )
-
-        predicted_class = result["predicted_class"]
-        confidence = result["confidence"]
-
-        with right:
-            st.subheader("Prediction")
-            st.success(f"Predicted class: {predicted_class}")
-            st.metric("Model confidence", f"{confidence * 100:.2f}%")
-
-            st.subheader("Class probabilities")
-            probability_data = {
-                label: float(score) * 100
-                for label, score in result["probabilities"].items()
-            }
-            st.bar_chart(probability_data, horizontal=True)
-
-        st.divider()
-        st.subheader("Grad-CAM visualization")
-        st.caption(
-            "Grad-CAM is an approximate visualization of image regions "
-            "that influenced the first ensemble model's prediction."
+uploaded = st.file_uploader("Upload brain MRI", type=["jpg","jpeg","png","bmp","webp"])
+if uploaded:
+    image, err = gate.validate_image_file(uploaded)
+    if err:
+        st.error(err); st.stop()
+    left, right = st.columns(2)
+    with left:
+        st.subheader("Uploaded image")
+        st.image(image, use_container_width=True)
+    with st.spinner("Checking whether this is a brain MRI..."):
+        accepted, p_brain, message = gate.check_brain_mri(
+            gate_model, image, threshold=gate_threshold, device=DEVICE
         )
-
+    st.write(f"Brain MRI screening score: **{p_brain*100:.2f}%**")
+    if not accepted:
+        st.error("🚫 Image rejected. " + message)
+        st.stop()
+    st.success("✅ Brain MRI screening passed. Proceeding to tumor classification.")
+    with st.spinner("Running spatial ensemble analysis..."):
         try:
-            preprocessed = result["preprocessed_rgb"]
-            input_tensor = bc.to_imagenet_tensor(preprocessed).unsqueeze(0).to(device)
-
-            heatmap, _, _ = bc.compute_gradcam(
-                models_list[0],
-                input_tensor,
-                target_class=config["classes"].index(predicted_class),
+            bc, models_list, weights, cfg = load_tumor_models()
+            rgb = np.asarray(image.convert("RGB"), dtype=np.uint8)
+            result = bc.predict_spatial_tta(
+                models_list, rgb,
+                image_size=int(cfg.get("image_size",224)), weights=weights
             )
-
-            heatmap_uint8 = np.uint8(np.clip(heatmap, 0, 1) * 255)
-            heatmap_color = cv2.applyColorMap(heatmap_uint8, cv2.COLORMAP_JET)
-            heatmap_color = cv2.cvtColor(heatmap_color, cv2.COLOR_BGR2RGB)
-            overlay = cv2.addWeighted(preprocessed, 0.60, heatmap_color, 0.40, 0)
-
-            st.image(
-                overlay,
-                caption="Grad-CAM overlay (model explanation aid, not a tumor boundary)",
-                use_container_width=True,
-            )
-        except Exception as cam_error:
-            st.warning(f"Grad-CAM could not be generated: {cam_error}")
-
-    except Exception as exc:
-        st.error(f"Could not process this image: {exc}")
-
-st.divider()
-st.warning(
-    "**Medical disclaimer:** This AI application is an educational research "
-    "prototype, not a medical device. Its predictions are not a diagnosis and "
-    "must not be used to rule out a tumor or make treatment decisions. "
-    "Always consult a qualified radiologist or medical professional."
-)
+        except Exception as e:
+            st.exception(e)
+            st.stop()
+    with right:
+        st.subheader("Research model output")
+        st.metric("Predicted class", result["predicted_class"])
+        st.metric("Classifier confidence", f'{result["confidence"]*100:.2f}%')
+        st.bar_chart(result["probabilities"])
+    st.warning(
+        "Research prototype only. This output is not a diagnosis. "
+        "A negative or high-confidence result cannot rule out disease. "
+        "Consult a qualified radiologist."
+    )
+    st.caption(
+        "The input gate reduces out-of-domain uploads but cannot guarantee rejection "
+        "of every unfamiliar or deliberately deceptive image. Performance depends on "
+        "the diversity and quality of its training data."
+    )

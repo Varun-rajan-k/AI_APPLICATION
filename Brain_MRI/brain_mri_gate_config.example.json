@@ -1,0 +1,10 @@
+{
+  "classes": [
+    "non_brain_mri",
+    "brain_mri"
+  ],
+  "image_size": 224,
+  "brain_mri_accept_threshold": 0.9,
+  "checkpoint": "brain_mri_gate.pt",
+  "note": "Example only. Copy to brain_mri_gate_config.json after training and calibration."
+}
