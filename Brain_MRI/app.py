@@ -6,10 +6,11 @@ Pipeline:
   2. Four-class brain tumor classifier: spatial-attention PyTorch ensemble
      (EfficientNet-B0 + ResNet34, 6-view TTA) blended with the converted Keras
      EfficientNet-B0 classifier (ONNX) and calibrated class log-biases.
-  3. TumorSafe v2 second-opinion safety net: when stage 2 says NO TUMOR, the same
+  3. TumorSafe second-opinion safety net: when stage 2 says NO TUMOR, the same
      trained models are re-run with distortion-safe preprocessing, EffNet-dominant
-     weights, combined-tumor quadrant rescue and a ring-lesion cue; the NO TUMOR
-     result is overridden only when second-opinion tumor evidence is strong.
+     weights, combined-tumor quadrant rescue and ring-lesion cues (bright-rim or
+     dark-rim/bright-core with focal-crop support); the NO TUMOR result is overridden
+     only when second-opinion tumor evidence is strong.
   4. Output clearly states NO TUMOR or TUMOR + category with probabilities.
 """
 from pathlib import Path
@@ -29,8 +30,8 @@ sys.path.insert(0, str(HERE))
 
 import brain_mri_gate as gate
 
-BRAINSCAN_CORE_VERSION = "v3"
-MODEL_CACHE_KEY = "v3-tumorsafe-2026-12-25"
+BRAINSCAN_CORE_VERSION = "v4"
+MODEL_CACHE_KEY = "v4-tumorsafe-2026-12-25"
 
 
 def load_brainscan_core():
@@ -195,13 +196,33 @@ if uploaded:
             )
             if safety_info.get("triggered"):
                 primary = result.get("primary_result", {})
-                ring_note = " plus a bright closed-ring lesion cue" if safety_info.get("ring_cue_detected") else ""
+                primary_tp = float(primary.get("tumor_probability", 1.0)) * 100.0
+                source = safety_info.get("trigger_source")
+                if source == "dark_rim_focal":
+                    evidence = (
+                        "a dark-rim (ring-like heterogeneous) lesion cue plus focal-crop model evidence "
+                        "triggered an override "
+                        f"(focal tumor probability {float(safety_info.get('focal_crop_tumor_prob') or 0.0) * 100:.1f}%)"
+                    )
+                elif source == "bright_ring_v2":
+                    evidence = (
+                        "the second-opinion TumorSafe v2 branch found strong tumor evidence plus a bright "
+                        "closed-ring lesion cue "
+                        f"(v2 tumor probability {float(safety_info['v2_effective_tumor_prob']) * 100:.1f}%)"
+                    )
+                else:
+                    ring_note = (
+                        " plus a bright closed-ring lesion cue"
+                        if safety_info.get("ring_cue_detected") else ""
+                    )
+                    evidence = (
+                        "the second-opinion TumorSafe v2 branch found strong tumor evidence"
+                        f"{ring_note} "
+                        f"(v2 tumor probability {float(safety_info['v2_effective_tumor_prob']) * 100:.1f}%)"
+                    )
                 st.info(
                     "TumorSafe safety net override: the primary pipeline initially leaned NO TUMOR "
-                    f"(tumor probability {float(primary.get('tumor_probability', 1.0)) * 100:.1f}%), "
-                    "but the second-opinion TumorSafe v2 branch found strong tumor evidence"
-                    f"{ring_note} (v2 tumor probability "
-                    f"{float(safety_info['v2_effective_tumor_prob']) * 100:.1f}%)."
+                    f"(tumor probability {primary_tp:.1f}%), but {evidence}."
                 )
 
         m1, m2, m3 = st.columns(3)
@@ -255,17 +276,34 @@ if uploaded:
                     details["TumorSafe v2 safety net"] = {
                         "triggered": bool(safety_info.get("triggered")),
                         "reason": safety_info.get("reason"),
+                        "trigger source": safety_info.get("trigger_source"),
                         "v2 effective tumor probability": round(float(safety_info["v2_effective_tumor_prob"]), 4),
                         "v2 full tumor probability": round(float(safety_info["v2_full_tumor_prob"]), 4),
                         "v2 best quadrant": safety_info["v2_best_quadrant"],
                         "v2 quadrant rescue triggered": bool(safety_info["v2_quadrant_rescue"]),
                         "v2 strongest subtype": safety_info["v2_subtype"],
-                        "ring-enhancing lesion cue detected": bool(safety_info.get("ring_cue_detected")),
+                        "bright-ring lesion cue detected": bool(safety_info.get("ring_cue_detected")),
+                        "dark-rim lesion cue detected": bool(safety_info.get("dark_rim_cue_detected")),
                     }
+                    if safety_info.get("dark_rim_cue_detected"):
+                        focal_probs = safety_info.get("focal_crop_probabilities") or {}
+                        details["TumorSafe dark-rim focal check"] = {
+                            "focal crop ratio": safety_info.get("focal_crop_ratio"),
+                            "focal tumor probability": (
+                                round(float(safety_info["focal_crop_tumor_prob"]), 4)
+                                if safety_info.get("focal_crop_tumor_prob") is not None else None
+                            ),
+                            "focal strongest subtype": safety_info.get("focal_crop_subtype"),
+                            "focal probabilities": {
+                                CLASS_DISPLAY[c]: round(float(v), 4)
+                                for c, v in focal_probs.items()
+                            },
+                        }
                     if safety_info.get("triggered"):
+                        shown_probs = safety_info.get("override_probabilities") or safety_info["v2_probabilities"]
                         details["TumorSafe safety net probabilities"] = {
                             CLASS_DISPLAY[c]: round(float(v), 4)
-                            for c, v in safety_info["v2_probabilities"].items()
+                            for c, v in shown_probs.items()
                         }
             st.write(details)
 

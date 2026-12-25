@@ -31,7 +31,7 @@
   },
   "tumor_safe_safety_net": {
     "enabled": true,
-    "note": "Second-opinion TumorSafe v2 branch on the SAME trained weights. It runs only when the primary pipeline predicts notumor. It re-preprocesses with aspect-preserving brain crop+pad + brain-masked CLAHE, weights the existing models EffNet-dominant, applies combined-tumor quadrant rescue, and overrides NO TUMOR only with strong v2 evidence whose strongest subtype is not pituitary. Validated on the held-out val/test caches: zero change to val/test predictions (val 98.91%, test 99.28%).",
+    "note": "Second-opinion TumorSafe branch on the SAME trained weights. It runs only when the primary pipeline predicts notumor. It re-preprocesses with aspect-preserving brain crop+pad + brain-masked CLAHE, weights the existing models EffNet-dominant, applies combined-tumor quadrant rescue, and overrides NO TUMOR only with strong v2 evidence whose strongest subtype is not pituitary. A complementary dark-rim / bright-core lesion cue with focal-crop model support catches ring-like lesions that full-image v2 misses. Validated on the held-out val/test caches: zero change to val/test predictions (val 98.91%, test 99.28%).",
     "model_weights": [
       0.9,
       0.1
@@ -49,6 +49,19 @@
       "min_radius_fraction": 0.03,
       "max_radius_fraction": 0.16,
       "min_v2_tumor_prob": 0.60
+    },
+    "dark_rim_cue": {
+      "enabled": true,
+      "note": "Complementary cue for lesions with a closed dark rim and a brighter heterogeneous core (seen in the 2026-12-25 second user scan). The cue alone never overrides: a 45% focal crop centred on the cue must also reach focal_min_tumor_prob under the same v2 preprocessing and 0.90/0.10 model weights. On the held-out val/test splits this cue has zero healthy hits at these thresholds.",
+      "min_contrast": 30.0,
+      "min_circularity": 0.55,
+      "min_radius_fraction": 0.03,
+      "max_radius_fraction": 0.16,
+      "min_hole_ratio": 0.15,
+      "max_hole_ratio": 0.80,
+      "min_inner_mean": 60.0,
+      "focal_crop_ratio": 0.45,
+      "focal_min_tumor_prob": 0.75
     }
   }
 }

@@ -22,6 +22,10 @@ Fixes two critical failure modes in the baseline notebook:
    - Overrides NO TUMOR only when the v2 effective tumor probability >= 0.80 (or a
      bright closed-ring lesion cue is detected with v2 >= 0.60) and the strongest v2
      subtype is not pituitary (guards against orbital/skull-base false alarms).
+   - Also recognises the complementary dark-rim / heterogeneous-core lesion pattern:
+     a closed dark rim inside the brain with a brighter core, corroborated by a
+     focal-crop model probability >= 0.75.  The focal crop is centred on the cue and
+     its own probabilities become the displayed second-opinion result.
 """
 
 import os
@@ -43,7 +47,7 @@ import torchvision.models as models
 
 CLASSES = ["glioma", "meningioma", "notumor", "pituitary"]
 # Bump when the inference API changes; app.py refreshes a stale in-process module.
-TUMORSAFE_VERSION = "v3"
+TUMORSAFE_VERSION = "v4"
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
@@ -375,6 +379,171 @@ def detect_bright_ring(
     return out
 
 
+def detect_dark_rim(
+    gray: np.ndarray,
+    min_radius_frac: float = 0.030,
+    max_radius_frac: float = 0.16,
+    min_circularity: float = 0.55,
+    min_contrast: float = 30.0,
+    min_hole_ratio: float = 0.15,
+    max_hole_ratio: float = 0.80,
+    min_inner_mean: float = 60.0,
+) -> List[Dict]:
+    """Return candidate closed dark-rim lesions (dark rim, brighter core) fully
+    inside the eroded brain mask.
+
+    This complements ``detect_bright_ring``: some tumors are a dark rim enclosing
+    a heterogeneous bright core instead of a bright rim enclosing a dark core.
+    Like the bright-ring cue, it is only a corroborating visual signal, never a
+    diagnosis on its own; the safety net also requires focal-crop model support.
+    """
+    h, w = gray.shape[:2]
+    bm = _ring_brain_mask(gray) > 0
+    if bm.sum() < 0.05 * h * w:
+        return []
+    r_lo = min_radius_frac * min(h, w)
+    r_hi = max_radius_frac * min(h, w)
+    cands: List[Dict] = []
+    kernel = np.ones((3, 3), np.uint8)
+
+    for thr in range(20, 91, 5):
+        # Dark pixels inside the brain; close one-pixel gaps in the rim.
+        m = ((gray <= thr) & bm).astype(np.uint8) * 255
+        m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, kernel)
+        cnts, hier = cv2.findContours(m, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+        if hier is None:
+            continue
+        hier = hier[0]
+        for i, c in enumerate(cnts):
+            if hier[i][3] != -1:  # outer contours only
+                continue
+            child = hier[i][2]
+            if child == -1:
+                continue
+            area = float(cv2.contourArea(c))
+            if area < 50:
+                continue
+            perim = float(cv2.arcLength(c, True))
+            if perim <= 0:
+                continue
+            circ = 4.0 * np.pi * area / (perim * perim)
+            if circ < min_circularity:
+                continue
+            r_eq = float(np.sqrt(area / np.pi))
+            if not (r_lo <= r_eq <= r_hi):
+                continue
+            while child != -1:
+                hole = cnts[child]
+                hole_area = float(cv2.contourArea(hole))
+                hole_ratio = hole_area / area
+                if (min_hole_ratio <= hole_ratio <= max_hole_ratio) and hole_area >= 20:
+                    x, y, bw, bh = cv2.boundingRect(c)
+                    if max(bw, bh) / max(1, min(bw, bh)) <= 2.0:
+                        cx, cy = x + bw / 2.0, y + bh / 2.0
+                        if (0 <= int(cy) < h and 0 <= int(cx) < w
+                                and bm[int(cy), int(cx)]):
+                            hm = np.zeros((h, w), dtype=np.uint8)
+                            cv2.drawContours(hm, [hole], -1, 255, -1)
+                            inner = gray[hm > 0]
+                            if len(inner) >= 8:
+                                om = np.zeros((h, w), dtype=np.uint8)
+                                cv2.drawContours(om, [c], -1, 255, -1)
+                                rim = (om > 0) & (hm == 0)
+                                inner_mean = float(inner.mean())
+                                inner_p90 = float(np.percentile(inner, 90))
+                                rim_mean = float(gray[rim].mean()) if rim.sum() >= 10 else 255.0
+                                contrast = inner_mean - rim_mean
+                                if (inner_mean >= min_inner_mean
+                                        and contrast >= min_contrast):
+                                    cands.append({
+                                        "cx": float(cx), "cy": float(cy),
+                                        "radius": r_eq, "circ": float(circ),
+                                        "area": area, "hole_area": hole_area,
+                                        "hole_ratio": hole_ratio, "thr": int(thr),
+                                        "inner_mean": inner_mean, "inner_p90": inner_p90,
+                                        "rim_mean": rim_mean, "contrast": float(contrast),
+                                    })
+                child = hier[child][0]
+
+    cands.sort(key=lambda d: d["contrast"] * d["circ"], reverse=True)
+    out: List[Dict] = []
+    for d in cands:
+        if all((d["cx"] - o["cx"]) ** 2 + (d["cy"] - o["cy"]) ** 2
+               > (0.6 * max(d["radius"], o["radius"])) ** 2 for o in out):
+            out.append(d)
+    return out
+
+
+def _focal_crop_from_square(
+    sq_rgb: np.ndarray,
+    cx: float,
+    cy: float,
+    ratio: float,
+) -> Tuple[np.ndarray, List[int]]:
+    """Crop a square window around a cue centre from the aspect-preserved square."""
+    h, w = sq_rgb.shape[:2]
+    side = max(8, int(round(float(ratio) * min(h, w))))
+    side = min(side, h, w)
+    x0 = int(round(float(cx) - side / 2.0))
+    y0 = int(round(float(cy) - side / 2.0))
+    x0 = max(0, min(w - side, x0))
+    y0 = max(0, min(h - side, y0))
+    crop = np.ascontiguousarray(sq_rgb[y0:y0 + side, x0:x0 + side])
+    return crop, [int(x0), int(y0), int(x0 + side), int(y0 + side)]
+
+
+def predict_focal_crop_tumor(
+    models_list: List["BrainScanSpatialNet"],
+    sq_rgb: np.ndarray,
+    candidate: Dict,
+    weights: Optional[List[float]] = None,
+    image_size: int = 224,
+    crop_ratio: float = 0.45,
+) -> Dict:
+    """Run the existing models on a focal crop centred on a detected cue.
+
+    Uses the same v2 preprocessing and EffNet-dominant weights as the safety net,
+    with full + horizontal-flip averaging.  The returned class probabilities are
+    the actual second-opinion probabilities when this path overrides NO TUMOR.
+    """
+    if weights is None:
+        weights = [1.0 / len(models_list)] * len(models_list)
+    crop, box = _focal_crop_from_square(
+        sq_rgb, float(candidate["cx"]), float(candidate["cy"]), crop_ratio
+    )
+    norm_img = preprocess_mri_v2_array(crop, image_size=image_size)
+    batch = torch.stack([to_imagenet_tensor(norm_img),
+                         to_imagenet_tensor(cv2.flip(norm_img, 1))], dim=0)
+    per_model = []
+    with torch.no_grad():
+        for m in models_list:
+            m.eval()
+            per_model.append(F.softmax(m(batch), dim=-1).cpu().numpy())
+    pm = np.stack(per_model, axis=0)  # [M, 2, 4]
+    w = np.asarray(weights, dtype=np.float64)
+    w = w / w.sum()
+    view_probs = np.tensordot(w, pm.astype(np.float64), axes=(0, 0))  # [2, 4]
+    final_prob = 0.5 * (view_probs[0] + view_probs[1])
+    final_prob = final_prob / final_prob.sum()
+
+    notumor_idx = CLASSES.index("notumor")
+    tumor_indices = [i for i in range(len(CLASSES)) if i != notumor_idx]
+    subtype_idx = max(tumor_indices, key=lambda c: float(final_prob[c]))
+
+    return {
+        "probabilities": {c: float(final_prob[i]) for i, c in enumerate(CLASSES)},
+        "final_prob": final_prob,
+        "subtype": CLASSES[subtype_idx],
+        "subtype_idx": subtype_idx,
+        "subtype_confidence": float(final_prob[subtype_idx]),
+        "tumor_probability": float(1.0 - final_prob[notumor_idx]),
+        "crop_ratio": float(crop_ratio),
+        "crop_box": box,
+        "preprocessed_rgb": norm_img,
+        "per_model_view_probs": pm,
+    }
+
+
 def _collect_per_model_view_probs(
     models_list: List["BrainScanSpatialNet"],
     rgb_uint8: np.ndarray,
@@ -474,14 +643,16 @@ def apply_tumor_safe_safety_net(
     safety_cfg: Optional[Dict] = None,
     image_size: int = 224,
 ) -> Tuple[Dict, Dict]:
-    """Override a primary NO TUMOR prediction only with strong v2 evidence.
+    """Override a primary NO TUMOR prediction only with strong second-opinion evidence.
 
     Trigger (when primary says notumor):
       * v2 effective tumor probability >= eff_tumor_threshold (0.80), OR
       * a bright closed-ring lesion cue is detected AND v2 effective tumor
-        probability >= ring_cue.min_v2_tumor_prob (0.60),
-    AND the strongest v2 tumor subtype is not in excluded_override_subtypes.
-    Returns (possibly updated result, diagnostics info).
+        probability >= ring_cue.min_v2_tumor_prob (0.60), OR
+      * a dark-rim / bright-core lesion cue is detected AND a focal crop centred
+        on the cue reaches dark_rim_cue.focal_min_tumor_prob (0.75),
+    AND neither the strongest v2 subtype nor the focal-crop subtype is in
+    excluded_override_subtypes.  Returns (possibly updated result, diagnostics info).
     """
     cfg = safety_cfg or {}
     info: Dict = {
@@ -505,11 +676,16 @@ def apply_tumor_safe_safety_net(
     )
 
     ring_cfg = cfg.get("ring_cue") or {}
-    ring_hit = None
-    if ring_cfg.get("enabled", False):
+    dark_cfg = cfg.get("dark_rim_cue") or {}
+    sq = None
+    gray = None
+    if ring_cfg.get("enabled", False) or dark_cfg.get("enabled", False):
         # Run on the same raw crop+pad geometry as v2 preprocessing, before CLAHE.
         sq = aspect_preserving_brain_crop_and_pad(rgb_uint8, image_size=image_size)
         gray = cv2.cvtColor(sq, cv2.COLOR_RGB2GRAY)
+
+    ring_hit = None
+    if ring_cfg.get("enabled", False) and gray is not None:
         ring_cands = detect_bright_ring(
             gray,
             min_radius_frac=float(ring_cfg.get("min_radius_fraction", 0.030)),
@@ -519,21 +695,59 @@ def apply_tumor_safe_safety_net(
         )
         ring_hit = ring_cands[0] if ring_cands else None
 
+    dark_hit = None
+    if dark_cfg.get("enabled", False) and gray is not None:
+        dark_cands = detect_dark_rim(
+            gray,
+            min_radius_frac=float(dark_cfg.get("min_radius_fraction", 0.030)),
+            max_radius_frac=float(dark_cfg.get("max_radius_fraction", 0.16)),
+            min_circularity=float(dark_cfg.get("min_circularity", 0.55)),
+            min_contrast=float(dark_cfg.get("min_contrast", 30.0)),
+            min_hole_ratio=float(dark_cfg.get("min_hole_ratio", 0.15)),
+            max_hole_ratio=float(dark_cfg.get("max_hole_ratio", 0.80)),
+            min_inner_mean=float(dark_cfg.get("min_inner_mean", 60.0)),
+        )
+        dark_hit = dark_cands[0] if dark_cands else None
+
+    focal = None
+    if dark_hit is not None and sq is not None:
+        focal = predict_focal_crop_tumor(
+            models_list,
+            sq,
+            dark_hit,
+            weights=cfg.get("model_weights"),
+            image_size=image_size,
+            crop_ratio=float(dark_cfg.get("focal_crop_ratio", 0.45)),
+        )
+
     eff = float(v2["effective_tumor_prob"])
     eff_thr = float(cfg.get("eff_tumor_threshold", 0.80))
     ring_thr = float(ring_cfg.get("min_v2_tumor_prob", 0.60))
+    focal_thr = float(dark_cfg.get("focal_min_tumor_prob", 0.75))
     excluded = {str(s).lower() for s in cfg.get("excluded_override_subtypes", [])}
+
+    subtype = v2["subtype"]
+    focal_prob = float(focal["tumor_probability"]) if focal is not None else None
+    focal_subtype = focal["subtype"] if focal is not None else None
+
     strong_v2 = eff >= eff_thr
     ring_trigger = ring_hit is not None and eff >= ring_thr
-    subtype = v2["subtype"]
-    subtype_blocked = subtype.lower() in excluded
-    trigger = bool((strong_v2 or ring_trigger) and not subtype_blocked)
+    dark_rim_trigger = focal_prob is not None and focal_prob >= focal_thr
 
-    if subtype_blocked and (strong_v2 or ring_trigger):
-        reason = "blocked_subtype_" + subtype
-    elif trigger and strong_v2:
+    v2_blocked = subtype.lower() in excluded
+    focal_blocked = focal_subtype is not None and focal_subtype.lower() in excluded
+    subtype_blocked = v2_blocked or focal_blocked
+    any_evidence = strong_v2 or ring_trigger or dark_rim_trigger
+    trigger = bool(any_evidence and not subtype_blocked)
+
+    if subtype_blocked and any_evidence:
+        blocked_name = focal_subtype if (dark_rim_trigger and not strong_v2) else subtype
+        reason = "blocked_subtype_" + blocked_name.lower()
+    elif strong_v2:
         reason = "v2_eff_tumor_above_threshold"
-    elif trigger:
+    elif dark_rim_trigger:
+        reason = "dark_rim_cue_and_focal_model_support"
+    elif ring_trigger:
         reason = "ring_enhancing_cue_and_v2_support"
     else:
         reason = "v2_evidence_below_threshold"
@@ -550,6 +764,14 @@ def apply_tumor_safe_safety_net(
         "v2_probabilities": v2["probabilities"],
         "ring_cue_detected": ring_hit is not None,
         "ring_cue": ring_hit,
+        "dark_rim_cue_detected": dark_hit is not None,
+        "dark_rim_cue": dark_hit,
+        "focal_crop_ratio": float(focal["crop_ratio"]) if focal is not None else None,
+        "focal_crop_tumor_prob": focal_prob,
+        "focal_crop_subtype": focal_subtype,
+        "focal_crop_probabilities": focal["probabilities"] if focal is not None else None,
+        "focal_crop_box": focal["crop_box"] if focal is not None else None,
+        "focal_min_tumor_prob": focal_thr,
         "eff_tumor_threshold": eff_thr,
         "ring_min_v2_tumor_prob": ring_thr,
         "excluded_override_subtypes": sorted(excluded),
@@ -558,12 +780,45 @@ def apply_tumor_safe_safety_net(
         return primary_result, info
 
     notumor_idx = CLASSES.index("notumor")
+    if strong_v2:
+        source = "v2_full"
+    elif dark_rim_trigger:
+        source = "dark_rim_focal"
+    else:
+        source = "bright_ring_v2"
+
+    if source == "dark_rim_focal":
+        override_prob = dict(focal["probabilities"])
+        override_subtype = focal["subtype"]
+        override_conf = float(focal["subtype_confidence"])
+        override_tumor_prob = float(focal["tumor_probability"])
+        override_preprocessed = focal["preprocessed_rgb"]
+        pt_probs = dict(override_prob)
+        full_probs = dict(override_prob)
+    else:
+        override_prob = dict(v2["probabilities"])
+        override_subtype = subtype
+        override_conf = float(v2["subtype_confidence"])
+        override_tumor_prob = float(1.0 - v2["final_prob"][notumor_idx])
+        override_preprocessed = v2["preprocessed_rgb"]
+        pt_probs = {c: float(v2["final_prob"][i]) for i, c in enumerate(CLASSES)}
+        full_probs = {c: float(v2["full_prob"][i]) for i, c in enumerate(CLASSES)}
+
+    info.update({
+        "trigger_source": source,
+        "override_source": source,
+        "override_subtype": override_subtype,
+        "override_probabilities": override_prob,
+        "override_confidence": override_conf,
+        "override_tumor_probability": override_tumor_prob,
+    })
+
     overridden = dict(primary_result)
-    overridden["probabilities"] = dict(v2["probabilities"])
-    overridden["predicted_class"] = subtype
+    overridden["probabilities"] = override_prob
+    overridden["predicted_class"] = override_subtype
     overridden["is_tumor"] = True
-    overridden["confidence"] = float(v2["subtype_confidence"])
-    overridden["tumor_probability"] = float(1.0 - v2["final_prob"][notumor_idx])
+    overridden["confidence"] = override_conf
+    overridden["tumor_probability"] = override_tumor_prob
     overridden["primary_result"] = {
         "predicted_class": primary_result.get("predicted_class"),
         "confidence": primary_result.get("confidence"),
@@ -573,14 +828,10 @@ def apply_tumor_safe_safety_net(
         "full_probabilities": primary_result.get("full_probabilities"),
     }
     overridden["safety_net"] = info
-    overridden["preprocessed_rgb"] = v2["preprocessed_rgb"]
-    # The displayed PyTorch ensemble probabilities are now the v2 second-opinion ones.
-    overridden["pytorch_probabilities"] = {
-        c: float(v2["final_prob"][i]) for i, c in enumerate(CLASSES)
-    }
-    overridden["full_probabilities"] = {
-        c: float(v2["full_prob"][i]) for i, c in enumerate(CLASSES)
-    }
+    overridden["preprocessed_rgb"] = override_preprocessed
+    # The displayed PyTorch ensemble probabilities are now the override probabilities.
+    overridden["pytorch_probabilities"] = pt_probs
+    overridden["full_probabilities"] = full_probs
     return overridden, info
 
 

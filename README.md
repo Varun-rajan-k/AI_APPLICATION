@@ -26,20 +26,27 @@ The pipeline has three stages:
      misses and meningioma/pituitary/glioma confusions.
    - Output is explicit: **NO TUMOR DETECTED** or **TUMOR DETECTED - <Glioma | Meningioma |
      Pituitary Tumor>**, with confidence, tumor probability and the four class probabilities.
-3. **TumorSafe v2 second-opinion safety net** (`Brain_MRI/model_config.json` ->
+3. **TumorSafe second-opinion safety net** (`Brain_MRI/model_config.json` ->
    `tumor_safe_safety_net`)
    - Runs only when stage 2 predicts `notumor`, using the **same trained checkpoints** (no
      retraining).
    - Re-preprocesses with aspect-preserving brain crop+pad and brain-masked CLAHE, weights
      EfficientNet-B0 / ResNet34 at 0.90 / 0.10, applies combined-tumor quadrant rescue, and
-     can use a bright closed-ring lesion cue as corroborating evidence.
+     can use two complementary ring-lesion cues as corroborating evidence:
+     - a bright closed rim with a darker core (`ring_cue`);
+     - a closed dark rim with a brighter heterogeneous core (`dark_rim_cue`), which must also
+       be supported by a 45% focal crop centred on the cue (`focal_min_tumor_prob` 0.75).
    - Overrides **NO TUMOR** only when the v2 effective tumor probability is >= 0.80 (or >= 0.60
-     with a ring-lesion cue) **and** the strongest v2 subtype is not pituitary (blocks
+     with a bright-ring cue), or when the dark-rim cue plus focal-crop evidence reaches its
+     threshold, **and** neither the v2 subtype nor the focal subtype is pituitary (blocks
      orbital/skull-base false alarms).
-   - Example: a tumor scan with crops/overlays that made the primary pipeline lean `notumor`
-     is recovered as **TUMOR DETECTED - Meningioma** (v2 effective tumor probability 85.55%).
-     On the cached validation/testing splits the safety net triggers zero times, so accuracy
-     stays 98.91% / 99.28%.
+   - Examples:
+     - a tumor scan with crops/overlays that made the primary pipeline lean `notumor` is
+       recovered as **TUMOR DETECTED - Meningioma** (v2 effective tumor probability 85.55%);
+     - a heterogeneous dark-rim frontal lesion that full-image v2 scores only 6.28% is
+       recovered as **TUMOR DETECTED - Glioma** (focal-crop tumor probability 90.12%).
+   - On the cached validation/testing splits the safety net still triggers zero times, so
+     accuracy stays 98.91% / 99.28%.
 
 ## Quality metrics (zero-leakage BrainScan manifest splits, 552 images each)
 
@@ -88,8 +95,8 @@ evaluation sets were never used during training or threshold selection.
 - `Brain_MRI/brain_mri_gate.pt`, `Brain_MRI/brain_mri_gate_config.json`: trained gatekeeper
   weights + calibrated configuration.
 - `Brain_MRI/brainscan_core.py`: preprocessing, spatial attention ensemble, TTA,
-  Keras-ONNX blending, calibrated decision logic and the TumorSafe v2 safety net
-  (including the bright-ring lesion cue).
+  Keras-ONNX blending, calibrated decision logic and the TumorSafe safety net
+  (bright-ring cue, dark-rim cue and focal-crop corroboration).
 - `Brain_MRI/brainscan_keras_ensemble.onnx`: converted Keras EfficientNet-B0 classifier.
 - `Brain_MRI/model_config.json`: ensemble weights, calibration settings and
   `tumor_safe_safety_net` thresholds.
