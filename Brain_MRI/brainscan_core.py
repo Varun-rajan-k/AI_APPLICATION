@@ -474,11 +474,35 @@ def compute_gradcam(
     return cam_resized, probs, target_class
 
 
+def keras_onnx_probabilities(onnx_session, rgb_uint8: np.ndarray, image_size: int = 224) -> np.ndarray:
+    """
+    Run the converted Keras EfficientNet-B0 classifier (BrainScan_99_Best.keras -> ONNX).
+
+    The Keras model includes its own rescaling/normalization layers and accepts raw
+    0-255 RGB pixels in NHWC layout, so this path is independent of the PyTorch
+    CLAHE preprocessor used by the spatial ensemble.
+    """
+    im = Image.fromarray(np.asarray(rgb_uint8, dtype=np.uint8)).convert("RGB").resize(
+        (image_size, image_size), Image.Resampling.LANCZOS
+    )
+    x = np.asarray(im, dtype=np.float32)[None, ...]  # (1, H, W, 3)
+    input_name = onnx_session.get_inputs()[0].name
+    out = onnx_session.run(None, {input_name: x})[0]
+    p = np.clip(np.asarray(out[0], dtype=np.float64), 1e-12, None)
+    total = float(p.sum())
+    if total > 0:
+        p = p / total
+    return p
+
+
 def predict_spatial_tta(
     models_list: List[BrainScanSpatialNet],
     rgb_uint8: np.ndarray,
     image_size: int = 224,
     weights: Optional[List[float]] = None,
+    onnx_session=None,
+    keras_weight: float = 0.0,
+    class_bias: Optional[List[float]] = None,
 ) -> Dict:
     """
     Corner-Aware Multi-View TTA Inference:
@@ -488,8 +512,15 @@ def predict_spatial_tta(
          never suffer resolution/pooling loss.
     Aggregation:
       Uses full+flip baseline probabilities, and if a localized quadrant strongly detects
-      a specific tumor class (p_tumor > 0.70 while full scan leaned notumor), boosts
+      a specific tumor class (p_tumor > 0.72 while full scan leaned notumor), boosts
       tumor probability proportionally so peripheral corner lesions are never missed.
+
+    Optional final calibration (used by the deployed app):
+      - onnx_session + keras_weight: blend in the converted Keras EfficientNet-B0
+        probabilities (independent preprocessing, improves accuracy and category
+        discrimination; see work/analysis in the training report).
+      - class_bias: per-class log-probability bias calibrated on the held-out
+        validation split. Order follows CLASSES = [glioma, meningioma, notumor, pituitary].
     """
     if weights is None:
         weights = [1.0 / len(models_list)] * len(models_list)
@@ -536,11 +567,37 @@ def predict_spatial_tta(
         final_prob = 0.85 * full_prob + 0.15 * mean_quad
 
     final_prob = final_prob / final_prob.sum()
+    pytorch_prob = final_prob.astype(np.float64).copy()
+
+    # Optional cross-architecture blend with the converted Keras EfficientNet-B0 model.
+    if onnx_session is not None and keras_weight > 0:
+        keras_prob = keras_onnx_probabilities(onnx_session, rgb_uint8, image_size=image_size)
+        blend = (1.0 - float(keras_weight)) * pytorch_prob + float(keras_weight) * keras_prob
+        blend_sum = float(blend.sum())
+        if blend_sum > 0:
+            final_prob = blend / blend_sum
+
+    # Optional per-class log-probability bias (calibrated on held-out validation data to
+    # reduce systematic tumor->notumor misses and category confusions).
+    if class_bias is not None:
+        bias = np.asarray(class_bias, dtype=np.float64).reshape(-1)
+        if bias.size != len(CLASSES):
+            raise ValueError(f"class_bias must have {len(CLASSES)} values, got {bias.size}")
+        logits = np.log(np.clip(final_prob.astype(np.float64), 1e-9, 1.0)) + bias
+        logits = logits - logits.max()
+        calibrated = np.exp(logits)
+        final_prob = (calibrated / calibrated.sum()).astype(np.float32)
+
     pred_idx = int(np.argmax(final_prob))
+    predicted_class = CLASSES[pred_idx]
+    probabilities = {c: float(final_prob[i]) for i, c in enumerate(CLASSES)}
     return {
-        "predicted_class": CLASSES[pred_idx],
+        "predicted_class": predicted_class,
+        "is_tumor": predicted_class != "notumor",
         "confidence": float(final_prob[pred_idx]),
-        "probabilities": {c: float(final_prob[i]) for i, c in enumerate(CLASSES)},
+        "tumor_probability": float(1.0 - final_prob[notumor_idx]),
+        "probabilities": probabilities,
+        "pytorch_probabilities": {c: float(pytorch_prob[i]) for i, c in enumerate(CLASSES)},
         "full_probabilities": {c: float(full_prob[i]) for i, c in enumerate(CLASSES)},
         "preprocessed_rgb": norm_img,
     }

@@ -1,0 +1,41 @@
+{
+  "classes": [
+    "non_brain_mri",
+    "brain_mri"
+  ],
+  "image_size": 224,
+  "brain_mri_accept_threshold": 0.95,
+  "checkpoint": "brain_mri_gate.pt",
+  "architecture": "resnet18",
+  "metrics_at_threshold": {
+    "val": {
+      "n_brain": 552,
+      "n_nonbrain": 604,
+      "brain_recall": 0.99457,
+      "brain_missed": 3,
+      "nonbrain_false_accept_rate": 0.00166,
+      "nonbrain_false_accepts": 1,
+      "accuracy": 0.99654
+    },
+    "test": {
+      "n_brain": 552,
+      "n_nonbrain": 616,
+      "brain_recall": 0.99819,
+      "brain_missed": 1,
+      "nonbrain_false_accept_rate": 0.0,
+      "nonbrain_false_accepts": 0,
+      "accuracy": 0.99914
+    },
+    "external_brain_mri_plus_test_negatives": {
+      "n_brain": 1000,
+      "n_nonbrain": 616,
+      "brain_recall": 0.995,
+      "brain_missed": 5,
+      "nonbrain_false_accept_rate": 0.0,
+      "nonbrain_false_accepts": 0,
+      "accuracy": 0.99691
+    }
+  },
+  "training": "ResNet18 (ImageNet init), 3 frozen-backbone epochs + 1 full fine-tune epoch; best checkpoint = epoch 3 by validation loss. Positives: BrainScan zero-leakage train (4414) + external brain MRI (plane-aware axial/coronal/sagittal + Alzheimer, 1700). Negatives: 10 non-brain sources (2830 train): other-body MRI, ultrasound, knee X-ray, chest X-ray, brain CT, natural photos, medical figures.",
+  "note": "Threshold 0.95 was calibrated on the held-out Validation split for >=99.5% brain recall with minimal false accepts, then verified on Testing and held-out external brain MRI sources. Fail-closed: app refuses predictions if this config or the checkpoint is missing."
+}

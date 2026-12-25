@@ -17,5 +17,16 @@
       "checkpoint": "best_resnet_spatial.pt",
       "weight": 0.45
     }
-  ]
+  ],
+  "calibration": {
+    "keras_onnx_checkpoint": "brainscan_keras_ensemble.onnx",
+    "keras_weight": 0.5,
+    "class_log_bias": [
+      0.0,
+      -0.5,
+      -0.6,
+      -0.8
+    ],
+    "note": "Blends the spatial PyTorch ensemble with the converted Keras EfficientNet-B0 classifier (ONNX). class_log_bias is ordered as classes [glioma, meningioma, notumor, pituitary] and was calibrated on the held-out validation split (552 images)."
+  }
 }

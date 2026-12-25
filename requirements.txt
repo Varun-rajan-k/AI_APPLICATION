@@ -5,6 +5,7 @@ numpy
 pandas
 Pillow
 opencv-python-headless
+onnxruntime
 huggingface-hub
 scikit-learn==1.7.2
 joblib

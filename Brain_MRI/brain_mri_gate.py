@@ -40,10 +40,10 @@ def validate_image_file(uploaded_file, max_pixels: int = 40_000_000):
         return None, "The file is not a readable image. Upload JPG, PNG, BMP or WEBP."
 
 @torch.inference_mode()
-def check_brain_mri(model, pil_image, threshold: float = 0.90, device: str = "cpu"):
+def check_brain_mri(model, pil_image, threshold: float = 0.90, device: str = "cpu", image_size: int = 224):
     """Conservative gate. Returns accepted flag, probability, and explanatory message."""
     model.eval()
-    x = gate_transform()(pil_image).unsqueeze(0).to(device)
+    x = gate_transform(image_size)(pil_image).unsqueeze(0).to(device)
     logits = model(x)
     probs = torch.softmax(logits, dim=1)[0]
     # Class index 1 is brain_mri; index 0 is non_brain_mri.
