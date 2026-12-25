@@ -42,6 +42,8 @@ import torchvision.models as models
 
 
 CLASSES = ["glioma", "meningioma", "notumor", "pituitary"]
+# Bump when the inference API changes; app.py refreshes a stale in-process module.
+TUMORSAFE_VERSION = "v3"
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 

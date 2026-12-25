@@ -29,6 +29,22 @@ sys.path.insert(0, str(HERE))
 
 import brain_mri_gate as gate
 
+BRAINSCAN_CORE_VERSION = "v3"
+MODEL_CACHE_KEY = "v3-tumorsafe-2026-12-25"
+
+
+def load_brainscan_core():
+    """Import brainscan_core, refreshing it if the cloud runtime kept an older
+    module from before a redeploy (Streamlit hot-reloads app.py but may keep
+    already-imported modules in sys.modules)."""
+    import importlib
+
+    bc_mod = importlib.import_module("brainscan_core")
+    if getattr(bc_mod, "TUMORSAFE_VERSION", None) != BRAINSCAN_CORE_VERSION:
+        bc_mod = importlib.reload(bc_mod)
+    return bc_mod
+
+
 st.set_page_config(page_title="BrainScan AI Pro", layout="wide")
 st.title("BrainScan AI Pro")
 st.caption(
@@ -62,20 +78,18 @@ def load_gate():
 
 
 @st.cache_resource
-def load_tumor_models():
-    import brainscan_core as bc
-
+def load_tumor_models(cache_key: str = MODEL_CACHE_KEY):
     cfg = json.loads((HERE / "model_config.json").read_text())
     models_list, weights = [], []
     for entry in cfg["models"]:
         path = hf_hub_download(repo_id=HF_REPO, filename=entry["checkpoint"])
-        model = bc.BrainScanSpatialNet(entry["backbone"], num_classes=4, pretrained=False)
+        model = load_brainscan_core().BrainScanSpatialNet(entry["backbone"], num_classes=4, pretrained=False)
         state = torch.load(path, map_location="cpu", weights_only=True)
         model.load_state_dict(state)
         model.to(DEVICE).eval()
         models_list.append(model)
         weights.append(float(entry["weight"]))
-    return bc, models_list, weights, cfg
+    return models_list, weights, cfg
 
 
 @st.cache_resource
@@ -141,7 +155,8 @@ if uploaded:
 
     with st.spinner("Running calibrated multi-model ensemble analysis..."):
         try:
-            bc, models_list, weights, cfg = load_tumor_models()
+            bc = load_brainscan_core()
+            models_list, weights, cfg = load_tumor_models(MODEL_CACHE_KEY)
             onnx_session = load_keras_onnx()
             calib = cfg.get("calibration", {})
             rgb = np.asarray(image.convert("RGB"), dtype=np.uint8)
