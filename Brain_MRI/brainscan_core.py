@@ -15,6 +15,13 @@ Fixes two critical failure modes in the baseline notebook:
      dark T1-contrast scans and brighter T2/FLAIR/cropped scans.
    - Trains a diverse 2-backbone ensemble (EfficientNet-B0 + ResNet34) with Label-Smoothed
      Focal Loss and glioma-focused hard-example weighting.
+3. TumorSafe v2 second-opinion safety net (no retraining, same checkpoints):
+   - If the primary pipeline predicts `notumor`, re-runs the same two models with
+     aspect-preserving crop+pad + brain-masked CLAHE preprocessing, EffNet-dominant
+     weights (0.90/0.10) and combined-tumor quadrant rescue.
+   - Overrides NO TUMOR only when the v2 effective tumor probability >= 0.80 (or a
+     bright closed-ring lesion cue is detected with v2 >= 0.60) and the strongest v2
+     subtype is not pituitary (guards against orbital/skull-base false alarms).
 """
 
 import os
@@ -172,6 +179,407 @@ def preprocess_mri_array(img_rgb: np.ndarray, image_size: int = 224) -> np.ndarr
     if p_high - p_low > 15.0:
         rgb_norm = np.clip((rgb_norm - p_low) * (255.0 / (p_high - p_low)), 0.0, 255.0)
     return rgb_norm.astype(np.uint8)
+
+
+# ---------------------------------------------------------------------------
+# TumorSafe v2 second-opinion branch (safety net)
+# ---------------------------------------------------------------------------
+# The primary pipeline above is left unchanged.  When it predicts "notumor",
+# the app can ask a second-opinion branch built on the *same* trained weights
+# but with distortion-safe v2 preprocessing, EffNet-dominant weights and
+# combined-tumor quadrant rescue.  The branch only overrides NO TUMOR when the
+# evidence is strong and the strongest v2 subtype is not pituitary (pituitary
+# over-calls on orbital / skull-base slices were the dominant v2 false alarms).
+
+
+def aspect_preserving_brain_crop_and_pad(
+    img_rgb: np.ndarray,
+    image_size: int = 224,
+    margin_ratio: float = 0.04,
+) -> np.ndarray:
+    """Crop empty black margins (keeping a 4% safety margin) and pad
+    aspect-preservingly to a square black canvas so round lesions stay round."""
+    rgb = np.asarray(img_rgb, dtype=np.uint8)
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    thresh = max(8, int(np.percentile(gray, 25)) + 5)
+    mask = (gray > thresh).astype(np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    coords = cv2.findNonZero(mask)
+
+    if coords is not None and len(coords) > 100:
+        x, y, bw, bh = cv2.boundingRect(coords)
+        if bw > rgb.shape[1] * 0.25 and bh > rgb.shape[0] * 0.25:
+            pad_x = int(bw * margin_ratio)
+            pad_y = int(bh * margin_ratio)
+            x0 = max(0, x - pad_x)
+            y0 = max(0, y - pad_y)
+            x1 = min(rgb.shape[1], x + bw + pad_x)
+            y1 = min(rgb.shape[0], y + bh + pad_y)
+            rgb = rgb[y0:y1, x0:x1]
+
+    ih, iw = rgb.shape[:2]
+    scale = image_size / max(ih, iw)
+    nh, nw = max(1, int(round(ih * scale))), max(1, int(round(iw * scale)))
+    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
+    resized = cv2.resize(rgb, (nw, nh), interpolation=interp)
+
+    canvas = np.zeros((image_size, image_size, 3), dtype=np.uint8)
+    oy = (image_size - nh) // 2
+    ox = (image_size - nw) // 2
+    canvas[oy:oy + nh, ox:ox + nw] = resized
+    return canvas
+
+
+def preprocess_mri_v2_array(img_rgb: np.ndarray, image_size: int = 224) -> np.ndarray:
+    """TumorSafe v2 preprocessing: aspect-preserving crop+pad, then CLAHE and
+    1%-99% percentile stretch applied ONLY inside the non-black brain mask."""
+    sq = aspect_preserving_brain_crop_and_pad(img_rgb, image_size=image_size)
+    gray = cv2.cvtColor(sq, cv2.COLOR_RGB2GRAY)
+    fg = gray > 8
+
+    lab = cv2.cvtColor(sq, cv2.COLOR_RGB2LAB)
+    l_chan, a_chan, b_chan = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    l_eq = clahe.apply(l_chan)
+    l_blend = cv2.addWeighted(l_eq, 0.60, l_chan, 0.40, 0)
+    l_out = np.where(fg, l_blend, l_chan)
+    rgb_norm = cv2.cvtColor(cv2.merge((l_out, a_chan, b_chan)), cv2.COLOR_LAB2RGB).astype(np.float32)
+
+    if int(fg.sum()) > 200:
+        fg_vals = rgb_norm[fg]
+        p_low, p_high = np.percentile(fg_vals, (1.0, 99.0))
+        if p_high - p_low > 15.0:
+            stretched = np.clip((rgb_norm - p_low) * (255.0 / (p_high - p_low)), 0.0, 255.0)
+            rgb_norm = np.where(fg[..., None], stretched, rgb_norm)
+    return rgb_norm.astype(np.uint8)
+
+
+def _ring_brain_mask(gray: np.ndarray, erode_frac: float = 0.055) -> np.ndarray:
+    """Eroded filled brain foreground mask used by the bright-ring cue."""
+    h, w = gray.shape[:2]
+    n = int(round(min(h, w) * erode_frac))
+    m = (gray > 10).astype(np.uint8) * 255
+    k = max(3, int(round(min(h, w) * 0.035)) | 1)
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (max(3, k // 3) | 1,) * 2))
+    cnts, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not cnts:
+        return np.zeros((h, w), dtype=np.uint8)
+    big = max(cnts, key=cv2.contourArea)
+    bm = np.zeros((h, w), dtype=np.uint8)
+    cv2.drawContours(bm, [big], -1, 255, -1)
+    if n > 0:
+        e = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * n + 1, 2 * n + 1))
+        bm = cv2.erode(bm, e)
+    return bm
+
+
+def detect_bright_ring(
+    gray: np.ndarray,
+    min_radius_frac: float = 0.030,
+    max_radius_frac: float = 0.16,
+    min_circularity: float = 0.65,
+    min_contrast: float = 40.0,
+) -> List[Dict]:
+    """Return candidate bright closed-ring lesions (bright rim, darker core)
+    fully inside the eroded brain mask.  This is a high-precision visual cue
+    for a ring-enhancing lesion, NOT a diagnosis; it is only one corroborating
+    signal of the TumorSafe safety net."""
+    h, w = gray.shape[:2]
+    bm = _ring_brain_mask(gray)
+    if (bm > 0).sum() < 0.05 * h * w:
+        return []
+    r_lo = min_radius_frac * min(h, w)
+    r_hi = max_radius_frac * min(h, w)
+    cands: List[Dict] = []
+
+    vals = gray[bm > 0]
+    hi = float(np.percentile(vals, 99.7))
+    p90 = float(np.percentile(vals, 90))
+    thresholds = sorted({
+        int(round(t)) for t in [
+            0.55 * hi + 0.45 * p90, 0.65 * hi + 0.35 * p90, 0.75 * hi + 0.25 * p90,
+            0.85 * hi, 140, 155, 170, 185, 200,
+        ] if 80 <= t <= 250
+    })
+    for thr in thresholds:
+        m = ((gray >= thr) & (bm > 0)).astype(np.uint8) * 255
+        cnts, hier = cv2.findContours(m, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+        if hier is None:
+            continue
+        hier = hier[0]
+        for i, c in enumerate(cnts):
+            if hier[i][3] != -1:  # only outer contours
+                continue
+            child = hier[i][2]
+            if child == -1:
+                continue
+            while child != -1:
+                hole = cnts[child]
+                child = hier[child][0]
+                area = float(cv2.contourArea(c))
+                hole_area = float(cv2.contourArea(hole))
+                if area < 60 or hole_area < 20:
+                    continue
+                perim = float(cv2.arcLength(c, True))
+                if perim <= 0:
+                    continue
+                circ = 4.0 * np.pi * area / (perim * perim)
+                r_eq = float(np.sqrt(area / np.pi))
+                if not (r_lo <= r_eq <= r_hi):
+                    continue
+                if circ < min_circularity:
+                    continue
+                if not (0.10 <= hole_area / area <= 0.78):
+                    continue
+                x, y, bw, bh = cv2.boundingRect(c)
+                if bw < 3 or bh < 3:
+                    continue
+                if bw / max(1, bh) > 2.2 or bh / max(1, bw) > 2.2:
+                    continue
+                cx, cy = x + bw / 2.0, y + bh / 2.0
+                if not (0 <= int(cy) < h and 0 <= int(cx) < w and bm[int(cy), int(cx)] > 0):
+                    continue
+                # Contrast: bright ring band vs darker enclosed interior.
+                hm = np.zeros((h, w), dtype=np.uint8)
+                cv2.drawContours(hm, [hole], -1, 255, -1)
+                hk = max(1, int(round(r_eq * 0.15)))
+                if hk > 0:
+                    hm = cv2.erode(hm, np.ones((2 * hk + 1, 2 * hk + 1), np.uint8))
+                if (hm > 0).sum() < 8:
+                    continue
+                inner_mean = float(gray[hm > 0].mean())
+                om = np.zeros((h, w), dtype=np.uint8)
+                cv2.drawContours(om, [c], -1, 255, -1)
+                band = (om > 0) & (hm == 0)
+                if band.sum() < 10:
+                    continue
+                band_mean = float(gray[band].mean())
+                contrast = band_mean - inner_mean
+                if contrast < min_contrast:
+                    continue
+                cands.append({
+                    "cx": float(cx), "cy": float(cy), "radius": r_eq,
+                    "circ": float(circ), "area": area, "hole_area": hole_area,
+                    "hole_ratio": hole_area / area, "thr": int(thr),
+                    "band_mean": band_mean, "inner_mean": inner_mean, "contrast": contrast,
+                })
+    cands.sort(key=lambda d: d["contrast"] * d["circ"], reverse=True)
+    out: List[Dict] = []
+    for d in cands:
+        if all((d["cx"] - o["cx"]) ** 2 + (d["cy"] - o["cy"]) ** 2
+               > (0.6 * max(d["radius"], o["radius"])) ** 2 for o in out):
+            out.append(d)
+    return out
+
+
+def _collect_per_model_view_probs(
+    models_list: List["BrainScanSpatialNet"],
+    rgb_uint8: np.ndarray,
+    image_size: int = 224,
+    preprocess: str = "v2",
+    quad_ratio: float = 0.72,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Per-model 6-view softmax probabilities [M, 6, 4] + preprocessed RGB."""
+    if preprocess == "v2":
+        norm_img = preprocess_mri_v2_array(rgb_uint8, image_size=image_size)
+    else:
+        norm_img = preprocess_mri_array(rgb_uint8, image_size=image_size)
+    h, w = norm_img.shape[:2]
+    q = max(1, int(round(image_size * float(quad_ratio))))
+    views = [
+        norm_img,
+        cv2.flip(norm_img, 1),
+        cv2.resize(norm_img[0:q, 0:q], (w, h), interpolation=cv2.INTER_CUBIC),
+        cv2.resize(norm_img[0:q, w - q:w], (w, h), interpolation=cv2.INTER_CUBIC),
+        cv2.resize(norm_img[h - q:h, 0:q], (w, h), interpolation=cv2.INTER_CUBIC),
+        cv2.resize(norm_img[h - q:h, w - q:w], (w, h), interpolation=cv2.INTER_CUBIC),
+    ]
+    batch = torch.stack([to_imagenet_tensor(v) for v in views], dim=0)
+    per_model = []
+    with torch.no_grad():
+        for m in models_list:
+            m.eval()
+            per_model.append(F.softmax(m(batch), dim=-1).cpu().numpy())
+    return np.stack(per_model, axis=0), norm_img
+
+
+def predict_tumor_safe_branch(
+    models_list: List["BrainScanSpatialNet"],
+    rgb_uint8: np.ndarray,
+    weights: Optional[List[float]] = None,
+    image_size: int = 224,
+    quad_ratio: float = 0.72,
+    quad_rescue_threshold: float = 0.60,
+) -> Dict:
+    """TumorSafe v2 second-opinion branch on the existing trained weights.
+
+    Uses the v2 preprocessing, EffNet-dominant model weights, combined-tumor
+    full/flip + overlapping-quadrant rescue and returns the effective tumor
+    probability together with v2 class probabilities.  No training change.
+    """
+    if weights is None:
+        weights = [1.0 / len(models_list)] * len(models_list)
+    pm, norm_img = _collect_per_model_view_probs(
+        models_list, rgb_uint8, image_size=image_size,
+        preprocess="v2", quad_ratio=quad_ratio,
+    )
+    w = np.asarray(weights, dtype=np.float64)
+    w = w / w.sum()
+    view_probs = np.tensordot(w, pm.astype(np.float64), axes=(0, 0))  # [6, 4]
+
+    notumor_idx = CLASSES.index("notumor")
+    tumor_indices = [i for i in range(len(CLASSES)) if i != notumor_idx]
+    full_prob = 0.5 * (view_probs[0] + view_probs[1])
+    quad_probs = view_probs[2:]
+
+    full_tumor = float(1.0 - full_prob[notumor_idx])
+    quad_tumor = 1.0 - quad_probs[:, notumor_idx]
+    best_q = int(np.argmax(quad_tumor))
+    best_qt = float(quad_tumor[best_q])
+    rescue = bool(best_qt >= float(quad_rescue_threshold) and best_qt > full_tumor + 0.05)
+    if rescue:
+        final_prob = 0.35 * full_prob + 0.65 * quad_probs[best_q]
+        eff_tumor = float(max(1.0 - final_prob[notumor_idx], 0.5 * full_tumor + 0.5 * best_qt))
+    else:
+        final_prob = full_prob.copy()
+        eff_tumor = full_tumor
+    final_prob = final_prob / final_prob.sum()
+    subtype_idx = max(tumor_indices, key=lambda c: float(final_prob[c]))
+
+    return {
+        "final_prob": final_prob,
+        "full_prob": full_prob,
+        "probabilities": {c: float(final_prob[i]) for i, c in enumerate(CLASSES)},
+        "full_probabilities": {c: float(full_prob[i]) for i, c in enumerate(CLASSES)},
+        "effective_tumor_prob": eff_tumor,
+        "full_tumor_prob": full_tumor,
+        "rescue_triggered": rescue,
+        "best_quadrant": ["TL", "TR", "BL", "BR"][best_q],
+        "best_quadrant_tumor_prob": best_qt,
+        "subtype": CLASSES[subtype_idx],
+        "subtype_idx": subtype_idx,
+        "subtype_confidence": float(final_prob[subtype_idx]),
+        "preprocessed_rgb": norm_img,
+        "per_model_view_probs": pm,
+    }
+
+
+def apply_tumor_safe_safety_net(
+    primary_result: Dict,
+    models_list: List["BrainScanSpatialNet"],
+    rgb_uint8: np.ndarray,
+    safety_cfg: Optional[Dict] = None,
+    image_size: int = 224,
+) -> Tuple[Dict, Dict]:
+    """Override a primary NO TUMOR prediction only with strong v2 evidence.
+
+    Trigger (when primary says notumor):
+      * v2 effective tumor probability >= eff_tumor_threshold (0.80), OR
+      * a bright closed-ring lesion cue is detected AND v2 effective tumor
+        probability >= ring_cue.min_v2_tumor_prob (0.60),
+    AND the strongest v2 tumor subtype is not in excluded_override_subtypes.
+    Returns (possibly updated result, diagnostics info).
+    """
+    cfg = safety_cfg or {}
+    info: Dict = {
+        "enabled": bool(cfg.get("enabled", False)),
+        "checked": False,
+        "triggered": False,
+        "reason": "disabled",
+    }
+    if not info["enabled"] or primary_result.get("predicted_class") != "notumor":
+        info["reason"] = "disabled" if not info["enabled"] else "not_needed_primary_predicted_tumor"
+        return primary_result, info
+
+    info["checked"] = True
+    v2 = predict_tumor_safe_branch(
+        models_list,
+        rgb_uint8,
+        weights=cfg.get("model_weights"),
+        image_size=image_size,
+        quad_ratio=float(cfg.get("quad_view_ratio", 0.72)),
+        quad_rescue_threshold=float(cfg.get("quad_rescue_threshold", 0.60)),
+    )
+
+    ring_cfg = cfg.get("ring_cue") or {}
+    ring_hit = None
+    if ring_cfg.get("enabled", False):
+        # Run on the same raw crop+pad geometry as v2 preprocessing, before CLAHE.
+        sq = aspect_preserving_brain_crop_and_pad(rgb_uint8, image_size=image_size)
+        gray = cv2.cvtColor(sq, cv2.COLOR_RGB2GRAY)
+        ring_cands = detect_bright_ring(
+            gray,
+            min_radius_frac=float(ring_cfg.get("min_radius_fraction", 0.030)),
+            max_radius_frac=float(ring_cfg.get("max_radius_fraction", 0.16)),
+            min_circularity=float(ring_cfg.get("min_circularity", 0.65)),
+            min_contrast=float(ring_cfg.get("min_contrast", 40.0)),
+        )
+        ring_hit = ring_cands[0] if ring_cands else None
+
+    eff = float(v2["effective_tumor_prob"])
+    eff_thr = float(cfg.get("eff_tumor_threshold", 0.80))
+    ring_thr = float(ring_cfg.get("min_v2_tumor_prob", 0.60))
+    excluded = {str(s).lower() for s in cfg.get("excluded_override_subtypes", [])}
+    strong_v2 = eff >= eff_thr
+    ring_trigger = ring_hit is not None and eff >= ring_thr
+    subtype = v2["subtype"]
+    subtype_blocked = subtype.lower() in excluded
+    trigger = bool((strong_v2 or ring_trigger) and not subtype_blocked)
+
+    if subtype_blocked and (strong_v2 or ring_trigger):
+        reason = "blocked_subtype_" + subtype
+    elif trigger and strong_v2:
+        reason = "v2_eff_tumor_above_threshold"
+    elif trigger:
+        reason = "ring_enhancing_cue_and_v2_support"
+    else:
+        reason = "v2_evidence_below_threshold"
+
+    info.update({
+        "triggered": trigger,
+        "reason": reason,
+        "v2_effective_tumor_prob": eff,
+        "v2_full_tumor_prob": float(v2["full_tumor_prob"]),
+        "v2_best_quadrant": v2["best_quadrant"],
+        "v2_best_quadrant_tumor_prob": float(v2["best_quadrant_tumor_prob"]),
+        "v2_quadrant_rescue": bool(v2["rescue_triggered"]),
+        "v2_subtype": subtype,
+        "v2_probabilities": v2["probabilities"],
+        "ring_cue_detected": ring_hit is not None,
+        "ring_cue": ring_hit,
+        "eff_tumor_threshold": eff_thr,
+        "ring_min_v2_tumor_prob": ring_thr,
+        "excluded_override_subtypes": sorted(excluded),
+    })
+    if not trigger:
+        return primary_result, info
+
+    notumor_idx = CLASSES.index("notumor")
+    overridden = dict(primary_result)
+    overridden["probabilities"] = dict(v2["probabilities"])
+    overridden["predicted_class"] = subtype
+    overridden["is_tumor"] = True
+    overridden["confidence"] = float(v2["subtype_confidence"])
+    overridden["tumor_probability"] = float(1.0 - v2["final_prob"][notumor_idx])
+    overridden["primary_result"] = {
+        "predicted_class": primary_result.get("predicted_class"),
+        "confidence": primary_result.get("confidence"),
+        "tumor_probability": primary_result.get("tumor_probability"),
+        "probabilities": primary_result.get("probabilities"),
+        "pytorch_probabilities": primary_result.get("pytorch_probabilities"),
+        "full_probabilities": primary_result.get("full_probabilities"),
+    }
+    overridden["safety_net"] = info
+    overridden["preprocessed_rgb"] = v2["preprocessed_rgb"]
+    # The displayed PyTorch ensemble probabilities are now the v2 second-opinion ones.
+    overridden["pytorch_probabilities"] = {
+        c: float(v2["final_prob"][i]) for i, c in enumerate(CLASSES)
+    }
+    overridden["full_probabilities"] = {
+        c: float(v2["full_prob"][i]) for i, c in enumerate(CLASSES)
+    }
+    return overridden, info
 
 
 def spatial_corner_augment(img: np.ndarray, rng: np.random.Generator) -> np.ndarray:
@@ -496,7 +904,7 @@ def keras_onnx_probabilities(onnx_session, rgb_uint8: np.ndarray, image_size: in
 
 
 def predict_spatial_tta(
-    models_list: List[BrainScanSpatialNet],
+    models_list: List["BrainScanSpatialNet"],
     rgb_uint8: np.ndarray,
     image_size: int = 224,
     weights: Optional[List[float]] = None,

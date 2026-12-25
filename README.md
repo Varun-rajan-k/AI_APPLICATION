@@ -2,7 +2,7 @@
 
 Streamlit app: **https://varun-ai-applications.streamlit.app/** (Brain MRI page)
 
-The pipeline has two stages:
+The pipeline has three stages:
 
 1. **Brain MRI gatekeeper** (`Brain_MRI/brain_mri_gate.pt` + `Brain_MRI/brain_mri_gate_config.json`)
    - ResNet18 binary classifier (ImageNet normalization, 224x224, 2 classes:
@@ -26,6 +26,20 @@ The pipeline has two stages:
      misses and meningioma/pituitary/glioma confusions.
    - Output is explicit: **NO TUMOR DETECTED** or **TUMOR DETECTED - <Glioma | Meningioma |
      Pituitary Tumor>**, with confidence, tumor probability and the four class probabilities.
+3. **TumorSafe v2 second-opinion safety net** (`Brain_MRI/model_config.json` ->
+   `tumor_safe_safety_net`)
+   - Runs only when stage 2 predicts `notumor`, using the **same trained checkpoints** (no
+     retraining).
+   - Re-preprocesses with aspect-preserving brain crop+pad and brain-masked CLAHE, weights
+     EfficientNet-B0 / ResNet34 at 0.90 / 0.10, applies combined-tumor quadrant rescue, and
+     can use a bright closed-ring lesion cue as corroborating evidence.
+   - Overrides **NO TUMOR** only when the v2 effective tumor probability is >= 0.80 (or >= 0.60
+     with a ring-lesion cue) **and** the strongest v2 subtype is not pituitary (blocks
+     orbital/skull-base false alarms).
+   - Example: a tumor scan with crops/overlays that made the primary pipeline lean `notumor`
+     is recovered as **TUMOR DETECTED - Meningioma** (v2 effective tumor probability 85.55%).
+     On the cached validation/testing splits the safety net triggers zero times, so accuracy
+     stays 98.91% / 99.28%.
 
 ## Quality metrics (zero-leakage BrainScan manifest splits, 552 images each)
 
@@ -74,9 +88,11 @@ evaluation sets were never used during training or threshold selection.
 - `Brain_MRI/brain_mri_gate.pt`, `Brain_MRI/brain_mri_gate_config.json`: trained gatekeeper
   weights + calibrated configuration.
 - `Brain_MRI/brainscan_core.py`: preprocessing, spatial attention ensemble, TTA,
-  Keras-ONNX blending and calibrated decision logic.
+  Keras-ONNX blending, calibrated decision logic and the TumorSafe v2 safety net
+  (including the bright-ring lesion cue).
 - `Brain_MRI/brainscan_keras_ensemble.onnx`: converted Keras EfficientNet-B0 classifier.
-- `Brain_MRI/model_config.json`: ensemble weights + calibration settings.
+- `Brain_MRI/model_config.json`: ensemble weights, calibration settings and
+  `tumor_safe_safety_net` thresholds.
 - `training/train_brain_mri_gate.py`, `training/DATASET_GUIDE.md`: gate training script and
   dataset documentation.
 

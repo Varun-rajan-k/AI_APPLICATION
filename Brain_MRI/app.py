@@ -6,7 +6,11 @@ Pipeline:
   2. Four-class brain tumor classifier: spatial-attention PyTorch ensemble
      (EfficientNet-B0 + ResNet34, 6-view TTA) blended with the converted Keras
      EfficientNet-B0 classifier (ONNX) and calibrated class log-biases.
-  3. Output clearly states NO TUMOR or TUMOR + category with probabilities.
+  3. TumorSafe v2 second-opinion safety net: when stage 2 says NO TUMOR, the same
+     trained models are re-run with distortion-safe preprocessing, EffNet-dominant
+     weights, combined-tumor quadrant rescue and a ring-lesion cue; the NO TUMOR
+     result is overridden only when second-opinion tumor evidence is strong.
+  4. Output clearly states NO TUMOR or TUMOR + category with probabilities.
 """
 from pathlib import Path
 import json
@@ -141,14 +145,22 @@ if uploaded:
             onnx_session = load_keras_onnx()
             calib = cfg.get("calibration", {})
             rgb = np.asarray(image.convert("RGB"), dtype=np.uint8)
+            image_size = int(cfg.get("image_size", 224))
             result = bc.predict_spatial_tta(
                 models_list,
                 rgb,
-                image_size=int(cfg.get("image_size", 224)),
+                image_size=image_size,
                 weights=weights,
                 onnx_session=onnx_session,
                 keras_weight=float(calib.get("keras_weight", 0.5)) if onnx_session is not None else 0.0,
                 class_bias=calib.get("class_log_bias"),
+            )
+            result, safety_info = bc.apply_tumor_safe_safety_net(
+                result,
+                models_list,
+                rgb,
+                cfg.get("tumor_safe_safety_net", {}),
+                image_size=image_size,
             )
         except Exception as e:  # noqa: BLE001
             st.exception(e)
@@ -166,6 +178,16 @@ if uploaded:
                 f"TUMOR DETECTED - {CLASS_DISPLAY[pred_cls]} "
                 f"({result['confidence'] * 100:.1f}% confidence)"
             )
+            if safety_info.get("triggered"):
+                primary = result.get("primary_result", {})
+                ring_note = " plus a bright closed-ring lesion cue" if safety_info.get("ring_cue_detected") else ""
+                st.info(
+                    "TumorSafe safety net override: the primary pipeline initially leaned NO TUMOR "
+                    f"(tumor probability {float(primary.get('tumor_probability', 1.0)) * 100:.1f}%), "
+                    "but the second-opinion TumorSafe v2 branch found strong tumor evidence"
+                    f"{ring_note} (v2 tumor probability "
+                    f"{float(safety_info['v2_effective_tumor_prob']) * 100:.1f}%)."
+                )
 
         m1, m2, m3 = st.columns(3)
         m1.metric("Prediction", "NO TUMOR" if pred_cls == "notumor" else f"TUMOR: {CLASS_DISPLAY[pred_cls]}")
@@ -190,21 +212,47 @@ if uploaded:
         )
 
         with st.expander("Model details"):
-            st.write(
-                {
-                    "Brain MRI gate probability": round(float(p_brain), 4),
-                    "Spatial ensemble (PyTorch, 6-view TTA)": {
-                        CLASS_DISPLAY[c]: round(float(result["pytorch_probabilities"][c]), 4)
-                        for c in bc.CLASSES
-                    },
-                    "Keras EfficientNet-B0 (ONNX) blended": (
-                        "unavailable - PyTorch ensemble only"
-                        if onnx_session is None
+            details = {
+                "Brain MRI gate probability": round(float(p_brain), 4),
+                "Spatial ensemble (PyTorch, 6-view TTA)": {
+                    CLASS_DISPLAY[c]: round(float(result["pytorch_probabilities"][c]), 4)
+                    for c in bc.CLASSES
+                },
+                "Keras EfficientNet-B0 (ONNX) blended": (
+                    "unavailable - PyTorch ensemble only"
+                    if onnx_session is None
+                    else (
+                        f"primary decision blended at weight {float(calib.get('keras_weight', 0.5)):.2f}; "
+                        "overridden by TumorSafe v2 safety net"
+                        if safety_info.get("triggered")
                         else f"blended at weight {float(calib.get('keras_weight', 0.5)):.2f}"
-                    ),
-                    "Decision rule": "argmax of calibrated class probabilities after 50/50 blend",
-                }
-            )
+                    )
+                ),
+                "Decision rule": (
+                    "argmax of calibrated class probabilities after 50/50 blend; "
+                    "TumorSafe v2 second-opinion safety net can override a primary NO TUMOR prediction"
+                ),
+            }
+            if safety_info.get("enabled"):
+                if not safety_info.get("checked"):
+                    details["TumorSafe v2 safety net"] = "not needed (primary prediction was already tumor)"
+                else:
+                    details["TumorSafe v2 safety net"] = {
+                        "triggered": bool(safety_info.get("triggered")),
+                        "reason": safety_info.get("reason"),
+                        "v2 effective tumor probability": round(float(safety_info["v2_effective_tumor_prob"]), 4),
+                        "v2 full tumor probability": round(float(safety_info["v2_full_tumor_prob"]), 4),
+                        "v2 best quadrant": safety_info["v2_best_quadrant"],
+                        "v2 quadrant rescue triggered": bool(safety_info["v2_quadrant_rescue"]),
+                        "v2 strongest subtype": safety_info["v2_subtype"],
+                        "ring-enhancing lesion cue detected": bool(safety_info.get("ring_cue_detected")),
+                    }
+                    if safety_info.get("triggered"):
+                        details["TumorSafe safety net probabilities"] = {
+                            CLASS_DISPLAY[c]: round(float(v), 4)
+                            for c, v in safety_info["v2_probabilities"].items()
+                        }
+            st.write(details)
 
     st.warning(
         "Research prototype only. This output is not a diagnosis. "
