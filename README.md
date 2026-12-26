@@ -68,9 +68,14 @@ The pipeline has three stages:
      - a heterogeneous dark-rim frontal lesion that full-image v2 scores only 6.28% is
        recovered as **TUMOR DETECTED - Glioma** (focal-crop tumor probability 90.12%);
      - validation `Te-gl_318.jpg` (true glioma, primary leaned `notumor`) is recovered as
-       **TUMOR DETECTED - Meningioma** by the retrained rescue branch (effective tumor
-       probability 86.25%, best quadrant 95.13%; the subtype is still swapped, so the
-       tumor is caught but the category is wrong).
+       **TUMOR DETECTED - Meningioma** by the retrained rescue branch in the offline
+       pipeline-level audit (effective tumor probability 86.25%, best quadrant 95.13%; the
+       subtype is still swapped, so the tumor is caught but the category is wrong). **Caveat:**
+       this is a low-resolution 197x229 scan and the live gatekeeper only scores it
+       `p_brain = 0.8036` (below the 0.95 threshold), so the live app shows **IMAGE REJECTED**
+       rather than a tumor result for this specific image. The v5 rescue benefit for
+       `Te-gl_318.jpg` is therefore pipeline-level only; live uploads (new scan and ring
+       screenshot) pass the gate at 100% and are handled by the existing v4/v2 branches.
 
 ## Quality metrics (zero-leakage BrainScan manifest splits, 552 images each)
 
@@ -91,6 +96,11 @@ The pipeline has three stages:
   on the full validation + test audit (955 / 955 tumors detected).
 - Safety-net overrides on the audit: exactly one (validation `Te-gl_318.jpg` via the retrained
   branch); zero on test. The existing v4 branch still triggers zero times on val/test.
+- Gate caveat: `Te-gl_318.jpg` is rejected live by the 0.95 gatekeeper (`p_brain = 0.8036`).
+  The threshold was not lowered because `0.80` would also accept a test brain CT
+  (`p_brain = 0.931`), adding a false accept on test/external (0 -> 1 / 616 each; validation
+  healthy false accepts unchanged at 1 / 604). The rescue is verified pipeline-level; the
+  live app behaviour for this low-resolution scan is still reject-before-predict.
 - Audit script: `work/validate_v5.py`; cached results: `work/validation_v5.json`.
 - Retrained branch standalone comparison (not used as the primary): validation accuracy
   95.47% (0 missed tumors, 10 / 74 healthy false alarms), test accuracy 98.01% (0 missed
@@ -115,6 +125,12 @@ evaluation sets were never used during training or threshold selection.
   MRI, knee radiographs, real knee MRI, cardiac MRI, brain CT, chest X-ray, natural photos,
   prostate/pelvis MRI. **All 616 test negatives were rejected** (0 false accepts), including
   every brain CT and other-body MRI.
+- The 0.95 threshold misses 3 validation brain MRIs (including the low-resolution glioma
+  `Te-gl_318.jpg`, `p_brain = 0.8036`); lowering it to 0.80 would also accept validation
+  healthy brain `Tr-no_520.jpg` (`p_brain = 0.8226`) and external `00206_Meningioma_Axial_T1.jpg`
+  (`p_brain = 0.8645`), but it would also let one test brain CT through (`00446.jpg`,
+  `p_brain = 0.931`), adding a false accept on test and external (0 -> 1 / 616 each). The
+  calibrated 0.95 threshold is kept; gate misses remain a documented limitation.
 - Synthetic blank, solid-color, uniform noise, Gaussian noise and gradient images are all
   rejected (`p_brain <= 0.0005`).
 - If the gate checkpoint or config is missing, the app refuses to make tumor predictions
