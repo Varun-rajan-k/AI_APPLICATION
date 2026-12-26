@@ -26,6 +26,13 @@ Fixes two critical failure modes in the baseline notebook:
      a closed dark rim inside the brain with a brighter core, corroborated by a
      focal-crop model probability >= 0.75.  The focal crop is centred on the cue and
      its own probabilities become the displayed second-opinion result.
+4. Retrained TumorSafe v2 rescue branch:
+   - Uses the retrained EfficientNet-B0 + ResNet34 TumorSafe v2 checkpoints
+     (asymmetric false-negative loss, zero-leakage training split).
+   - Runs only if the primary predicted `notumor` and the existing safety net above
+     did not already override. Requires effective tumor probability >= 0.80 and a
+     non-pituitary strongest subtype. Recovers the one validation tumor missed by
+     the primary without adding any healthy override on validation/testing.
 """
 
 import os
@@ -47,7 +54,7 @@ import torchvision.models as models
 
 CLASSES = ["glioma", "meningioma", "notumor", "pituitary"]
 # Bump when the inference API changes; app.py refreshes a stale in-process module.
-TUMORSAFE_VERSION = "v4"
+TUMORSAFE_VERSION = "v5"
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
@@ -642,6 +649,8 @@ def apply_tumor_safe_safety_net(
     rgb_uint8: np.ndarray,
     safety_cfg: Optional[Dict] = None,
     image_size: int = 224,
+    retrained_models: Optional[List["BrainScanSpatialNet"]] = None,
+    retrained_cfg: Optional[Dict] = None,
 ) -> Tuple[Dict, Dict]:
     """Override a primary NO TUMOR prediction only with strong second-opinion evidence.
 
@@ -653,6 +662,11 @@ def apply_tumor_safe_safety_net(
         on the cue reaches dark_rim_cue.focal_min_tumor_prob (0.75),
     AND neither the strongest v2 subtype nor the focal-crop subtype is in
     excluded_override_subtypes.  Returns (possibly updated result, diagnostics info).
+
+    If none of those triggers, and `retrained_cfg` is enabled with
+    `retrained_models` loaded, the retrained TumorSafe v2 branch is evaluated as a
+    final rescue path using its own effective-tumor threshold and subtype exclusion
+    list.  Existing override precedence is preserved.
     """
     cfg = safety_cfg or {}
     info: Dict = {
@@ -738,7 +752,7 @@ def apply_tumor_safe_safety_net(
     focal_blocked = focal_subtype is not None and focal_subtype.lower() in excluded
     subtype_blocked = v2_blocked or focal_blocked
     any_evidence = strong_v2 or ring_trigger or dark_rim_trigger
-    trigger = bool(any_evidence and not subtype_blocked)
+    existing_trigger = bool(any_evidence and not subtype_blocked)
 
     if subtype_blocked and any_evidence:
         blocked_name = focal_subtype if (dark_rim_trigger and not strong_v2) else subtype
@@ -753,7 +767,7 @@ def apply_tumor_safe_safety_net(
         reason = "v2_evidence_below_threshold"
 
     info.update({
-        "triggered": trigger,
+        "triggered": existing_trigger,
         "reason": reason,
         "v2_effective_tumor_prob": eff,
         "v2_full_tumor_prob": float(v2["full_tumor_prob"]),
@@ -776,17 +790,85 @@ def apply_tumor_safe_safety_net(
         "ring_min_v2_tumor_prob": ring_thr,
         "excluded_override_subtypes": sorted(excluded),
     })
-    if not trigger:
+
+    source = None
+    if existing_trigger:
+        if strong_v2:
+            source = "v2_full"
+        elif dark_rim_trigger:
+            source = "dark_rim_focal"
+        else:
+            source = "bright_ring_v2"
+    else:
+        # Existing safety-net evidence did not override. Try the retrained
+        # TumorSafe v2 models as a high-precision rescue branch.
+        rcfg = retrained_cfg or {}
+        r_enabled = bool(rcfg.get("enabled", False)) and bool(retrained_models)
+        r_v2 = None
+        r_info: Dict = {
+            "retrained_checked": False,
+            "retrained_enabled": bool(rcfg.get("enabled", False)),
+        }
+        if r_enabled:
+            r_weights = rcfg.get("model_weights")
+            if r_weights is None:
+                r_weights = [float(m.get("weight", 1.0)) for m in rcfg.get("models", [])] or None
+            r_v2 = predict_tumor_safe_branch(
+                retrained_models,
+                rgb_uint8,
+                weights=r_weights,
+                image_size=image_size,
+                quad_ratio=float(rcfg.get("quad_view_ratio", 0.72)),
+                quad_rescue_threshold=float(rcfg.get("quad_rescue_threshold", 0.65)),
+            )
+            r_eff = float(r_v2["effective_tumor_prob"])
+            r_sub = r_v2["subtype"]
+            r_thr = float(rcfg.get("eff_tumor_threshold", 0.80))
+            r_excluded = {
+                str(s).lower()
+                for s in rcfg.get("excluded_override_subtypes", ["pituitary"])
+            }
+            r_blocked = r_sub.lower() in r_excluded
+            r_trigger = bool(r_eff >= r_thr and not r_blocked)
+            r_info = {
+                "retrained_checked": True,
+                "retrained_enabled": True,
+                "retrained_effective_tumor_prob": r_eff,
+                "retrained_full_tumor_prob": float(r_v2["full_tumor_prob"]),
+                "retrained_best_quadrant": r_v2["best_quadrant"],
+                "retrained_best_quadrant_tumor_prob": float(r_v2["best_quadrant_tumor_prob"]),
+                "retrained_quadrant_rescue": bool(r_v2["rescue_triggered"]),
+                "retrained_subtype": r_sub,
+                "retrained_probabilities": r_v2["probabilities"],
+                "retrained_eff_tumor_threshold": r_thr,
+                "retrained_excluded_override_subtypes": sorted(r_excluded),
+                "retrained_triggered": r_trigger,
+            }
+            if r_trigger:
+                source = "retrained_v2"
+                reason = "retrained_v2_eff_tumor_above_threshold"
+            elif r_blocked and r_eff >= r_thr:
+                reason = "blocked_subtype_" + r_sub.lower() + "_retrained"
+            elif any_evidence:
+                reason = reason + "+retrained_v2_below_threshold"
+            else:
+                reason = "retrained_v2_eff_tumor_below_threshold"
+        elif rcfg.get("enabled", False):
+            r_info = {
+                "retrained_checked": False,
+                "retrained_enabled": True,
+                "retrained_reason": "models_unavailable",
+            }
+            if not any_evidence:
+                reason = "retrained_v2_models_unavailable"
+        info.update(r_info)
+        info["reason"] = reason
+        info["triggered"] = source is not None
+
+    if source is None:
         return primary_result, info
 
     notumor_idx = CLASSES.index("notumor")
-    if strong_v2:
-        source = "v2_full"
-    elif dark_rim_trigger:
-        source = "dark_rim_focal"
-    else:
-        source = "bright_ring_v2"
-
     if source == "dark_rim_focal":
         override_prob = dict(focal["probabilities"])
         override_subtype = focal["subtype"]
@@ -795,6 +877,14 @@ def apply_tumor_safe_safety_net(
         override_preprocessed = focal["preprocessed_rgb"]
         pt_probs = dict(override_prob)
         full_probs = dict(override_prob)
+    elif source == "retrained_v2":
+        override_prob = dict(r_v2["probabilities"])
+        override_subtype = r_v2["subtype"]
+        override_conf = float(r_v2["subtype_confidence"])
+        override_tumor_prob = float(1.0 - r_v2["final_prob"][notumor_idx])
+        override_preprocessed = r_v2["preprocessed_rgb"]
+        pt_probs = {c: float(r_v2["final_prob"][i]) for i, c in enumerate(CLASSES)}
+        full_probs = {c: float(r_v2["full_prob"][i]) for i, c in enumerate(CLASSES)}
     else:
         override_prob = dict(v2["probabilities"])
         override_subtype = subtype

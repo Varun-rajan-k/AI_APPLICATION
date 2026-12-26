@@ -63,5 +63,27 @@
       "focal_crop_ratio": 0.45,
       "focal_min_tumor_prob": 0.75
     }
+  },
+  "retrained_tumor_safe": {
+    "enabled": true,
+    "note": "Second, retrained TumorSafe v2 checkpoints from BrainScan_AI_Pro (2026-12-25). Runs only when the primary pipeline predicted notumor and the existing safety net did not already override. Uses aspect-preserving v2 preprocessing, 6-view TTA with 0.72 overlapping quadrants, 0.75/0.25 EffNet/ResNet weights and combined-tumor quadrant rescue. On the held-out validation split, 0.80 is the lowest tested threshold that recovers the missed val tumor while adding no healthy override (pituitary top subtype is excluded).",
+    "models": [
+      {
+        "backbone": "efficientnet_b0",
+        "checkpoint": "best_effnet_tumorsafe_v2.pt",
+        "weight": 0.75
+      },
+      {
+        "backbone": "resnet34",
+        "checkpoint": "best_resnet_tumorsafe_v2.pt",
+        "weight": 0.25
+      }
+    ],
+    "quad_view_ratio": 0.72,
+    "quad_rescue_threshold": 0.65,
+    "eff_tumor_threshold": 0.80,
+    "excluded_override_subtypes": [
+      "pituitary"
+    ]
   }
 }

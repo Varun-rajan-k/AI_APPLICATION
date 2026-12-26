@@ -30,8 +30,8 @@ sys.path.insert(0, str(HERE))
 
 import brain_mri_gate as gate
 
-BRAINSCAN_CORE_VERSION = "v4"
-MODEL_CACHE_KEY = "v4-tumorsafe-2026-12-25"
+BRAINSCAN_CORE_VERSION = "v5"
+MODEL_CACHE_KEY = "v5-tumorsafe-2026-12-25"
 
 
 def load_brainscan_core():
@@ -91,6 +91,28 @@ def load_tumor_models(cache_key: str = MODEL_CACHE_KEY):
         models_list.append(model)
         weights.append(float(entry["weight"]))
     return models_list, weights, cfg
+
+
+@st.cache_resource
+def load_retrained_tumor_models(cache_key: str = MODEL_CACHE_KEY):
+    """Load the retrained TumorSafe v2 checkpoints shipped in Brain_MRI/."""
+    cfg = json.loads((HERE / "model_config.json").read_text())
+    rcfg = dict(cfg.get("retrained_tumor_safe", {}))
+    models_list, weights = [], []
+    if not rcfg.get("enabled", False):
+        return models_list, weights, rcfg
+    bc = load_brainscan_core()
+    for entry in rcfg.get("models", []):
+        ckpt = HERE / entry["checkpoint"]
+        if not ckpt.exists():
+            return [], [], rcfg
+        model = bc.BrainScanSpatialNet(entry["backbone"], num_classes=4, pretrained=False)
+        state = torch.load(ckpt, map_location="cpu", weights_only=True)
+        model.load_state_dict(state)
+        model.to(DEVICE).eval()
+        models_list.append(model)
+        weights.append(float(entry["weight"]))
+    return models_list, weights, rcfg
 
 
 @st.cache_resource
@@ -158,6 +180,7 @@ if uploaded:
         try:
             bc = load_brainscan_core()
             models_list, weights, cfg = load_tumor_models(MODEL_CACHE_KEY)
+            retrained_models, retrained_weights, retrained_cfg = load_retrained_tumor_models(MODEL_CACHE_KEY)
             onnx_session = load_keras_onnx()
             calib = cfg.get("calibration", {})
             rgb = np.asarray(image.convert("RGB"), dtype=np.uint8)
@@ -171,12 +194,17 @@ if uploaded:
                 keras_weight=float(calib.get("keras_weight", 0.5)) if onnx_session is not None else 0.0,
                 class_bias=calib.get("class_log_bias"),
             )
+            if retrained_weights:
+                retrained_cfg = dict(retrained_cfg)
+                retrained_cfg["model_weights"] = retrained_weights
             result, safety_info = bc.apply_tumor_safe_safety_net(
                 result,
                 models_list,
                 rgb,
                 cfg.get("tumor_safe_safety_net", {}),
                 image_size=image_size,
+                retrained_models=retrained_models,
+                retrained_cfg=retrained_cfg,
             )
         except Exception as e:  # noqa: BLE001
             st.exception(e)
@@ -209,6 +237,11 @@ if uploaded:
                         "the second-opinion TumorSafe v2 branch found strong tumor evidence plus a bright "
                         "closed-ring lesion cue "
                         f"(v2 tumor probability {float(safety_info['v2_effective_tumor_prob']) * 100:.1f}%)"
+                    )
+                elif source == "retrained_v2":
+                    evidence = (
+                        "the retrained TumorSafe v2 rescue branch found strong tumor evidence "
+                        f"(retrained v2 tumor probability {float(safety_info.get('retrained_effective_tumor_prob') or 0.0) * 100:.1f}%)"
                     )
                 else:
                     ring_note = (
@@ -266,7 +299,8 @@ if uploaded:
                 ),
                 "Decision rule": (
                     "argmax of calibrated class probabilities after 50/50 blend; "
-                    "TumorSafe v2 second-opinion safety net can override a primary NO TUMOR prediction"
+                    "TumorSafe second-opinion safety net (existing-weight v2 branch, ring cues, "
+                    "and retrained TumorSafe v2 rescue branch) can override a primary NO TUMOR prediction"
                 ),
             }
             if safety_info.get("enabled"):
@@ -297,6 +331,19 @@ if uploaded:
                             "focal probabilities": {
                                 CLASS_DISPLAY[c]: round(float(v), 4)
                                 for c, v in focal_probs.items()
+                            },
+                        }
+                    if safety_info.get("retrained_checked"):
+                        details["TumorSafe retrained v2 rescue branch"] = {
+                            "triggered": bool(safety_info.get("retrained_triggered")),
+                            "effective tumor probability": round(float(safety_info["retrained_effective_tumor_prob"]), 4),
+                            "full tumor probability": round(float(safety_info["retrained_full_tumor_prob"]), 4),
+                            "best quadrant": safety_info.get("retrained_best_quadrant"),
+                            "quadrant rescue triggered": bool(safety_info.get("retrained_quadrant_rescue")),
+                            "strongest subtype": safety_info.get("retrained_subtype"),
+                            "probabilities": {
+                                CLASS_DISPLAY[c]: round(float(v), 4)
+                                for c, v in (safety_info.get("retrained_probabilities") or {}).items()
                             },
                         }
                     if safety_info.get("triggered"):

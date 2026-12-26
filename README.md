@@ -2,6 +2,8 @@
 
 Streamlit app: **https://varun-ai-applications.streamlit.app/** (Brain MRI page)
 
+Pipeline version: **v5 (TumorSafe retrained rescue + ring-cue safety net)**
+
 The pipeline has three stages:
 
 1. **Brain MRI gatekeeper** (`Brain_MRI/brain_mri_gate.pt` + `Brain_MRI/brain_mri_gate_config.json`)
@@ -27,9 +29,10 @@ The pipeline has three stages:
    - Output is explicit: **NO TUMOR DETECTED** or **TUMOR DETECTED - <Glioma | Meningioma |
      Pituitary Tumor>**, with confidence, tumor probability and the four class probabilities.
 3. **TumorSafe second-opinion safety net** (`Brain_MRI/model_config.json` ->
-   `tumor_safe_safety_net`)
-   - Runs only when stage 2 predicts `notumor`, using the **same trained checkpoints** (no
-     retraining).
+   `tumor_safe_safety_net` and `retrained_tumor_safe`)
+   - Runs only when stage 2 predicts `notumor`.
+
+   **a) Same-checkpoint v2 branch + ring cues (v4)**
    - Re-preprocesses with aspect-preserving brain crop+pad and brain-masked CLAHE, weights
      EfficientNet-B0 / ResNet34 at 0.90 / 0.10, applies combined-tumor quadrant rescue, and
      can use two complementary ring-lesion cues as corroborating evidence:
@@ -40,25 +43,59 @@ The pipeline has three stages:
      with a bright-ring cue), or when the dark-rim cue plus focal-crop evidence reaches its
      threshold, **and** neither the v2 subtype nor the focal subtype is pituitary (blocks
      orbital/skull-base false alarms).
+
+   **b) Retrained TumorSafe v2 rescue branch (v5, from `BrainScan_AI_Pro`)**
+   - Uses the new retrained checkpoints shipped in `Brain_MRI/`:
+     `best_effnet_tumorsafe_v2.pt` (20.3 MB) and `best_resnet_tumorsafe_v2.pt` (86.9 MB).
+     They were fine-tuned on the zero-leakage 4,414-image training split with asymmetric
+     false-negative loss, then calibrated only on the 552-image validation split.
+   - Runs as a final rescue only if the primary predicted `notumor` **and** (a) did not
+     already override. Uses the same v2 preprocessing, 6-view TTA with 0.72 quadrants,
+     0.75 / 0.25 EffNet / ResNet weights and combined-tumor quadrant rescue.
+   - Overrides **NO TUMOR** only when the retrained v2 effective tumor probability is
+     >= 0.80 and its strongest subtype is not pituitary. The threshold was selected on the
+     validation split as the lowest tested value that recovers the missed validation tumor
+     without adding any healthy override; the test split was not used for tuning.
+   - Why a rescue branch and not a drop-in replacement: used with its own 0.18 tumor gate as
+     a standalone pipeline, the retrained ensemble reaches 100% tumor recall but only 95.47%
+     validation accuracy (10 healthy false alarms) and 98.01% test accuracy (4 healthy false
+     alarms). At the deployed 0.80 rescue threshold it keeps the calibrated primary's
+     specificity while closing its last validation tumor miss.
    - Examples:
      - a tumor scan with crops/overlays that made the primary pipeline lean `notumor` is
-       recovered as **TUMOR DETECTED - Meningioma** (v2 effective tumor probability 85.55%);
+       recovered as **TUMOR DETECTED - Meningioma** (same-checkpoint v2 effective tumor
+       probability 85.55%);
      - a heterogeneous dark-rim frontal lesion that full-image v2 scores only 6.28% is
-       recovered as **TUMOR DETECTED - Glioma** (focal-crop tumor probability 90.12%).
-   - On the cached validation/testing splits the safety net still triggers zero times, so
-     accuracy stays 98.91% / 99.28%.
+       recovered as **TUMOR DETECTED - Glioma** (focal-crop tumor probability 90.12%);
+     - validation `Te-gl_318.jpg` (true glioma, primary leaned `notumor`) is recovered as
+       **TUMOR DETECTED - Meningioma** by the retrained rescue branch (effective tumor
+       probability 86.25%, best quadrant 95.13%; the subtype is still swapped, so the
+       tumor is caught but the category is wrong).
 
 ## Quality metrics (zero-leakage BrainScan manifest splits, 552 images each)
 
 | Stage | Split | Accuracy | Tumor -> notumor misses | Notumor -> tumor false alarms | Errors |
 |---|---|---|---|---|---|
 | Old app: PyTorch TTA only | Validation | 94.93% | 4 / 478 | 4 / 74 | 28 |
-| Old app: PyTorch TTA only | Testing | 97.46% | 1 / 478 | 1 / 75 | 14 |
-| **New: TTA + Keras ONNX blend + calibrated bias** | Validation | **98.91%** | **1 / 478** | **1 / 74** | **6** |
-| **New: TTA + Keras ONNX blend + calibrated bias** | Testing | **99.28%** | **0 / 478** | **0 / 75** | **4** |
+| Old app: PyTorch TTA only | Testing | 97.46% | 1 / 477 | 1 / 75 | 14 |
+| Deployed primary: TTA + Keras ONNX blend + calibrated bias | Validation | 98.91% | 1 / 478 | 1 / 74 | 6 |
+| Deployed primary: TTA + Keras ONNX blend + calibrated bias | Testing | 99.28% | 0 / 477 | 0 / 75 | 4 |
+| **v5: primary + TumorSafe rescue branches** | Validation | **98.91%** | **0 / 478** | **1 / 74** | **6** |
+| **v5: primary + TumorSafe rescue branches** | Testing | **99.28%** | **0 / 477** | **0 / 75** | **4** |
+| **v5 combined** | **Validation + Testing (1,104)** | **99.09%** | **0 / 955** | **1 / 149** | **10** |
 
-Per-class test recall (new pipeline): glioma 99.42%, meningioma 98.73%, notumor 100%,
-pituitary 99.33%.
+- v5 combined macro F1: **99.16%**. Per-class combined recall: glioma 99.42%,
+  meningioma 98.09%, notumor 99.33%, pituitary 99.67%.
+- All 10 remaining errors are 9 tumor-subtype swaps (tumor still detected) and 1 healthy scan
+  flagged as tumor on validation (`Tr-no_261.jpg`). There are **zero tumor -> notumor misses**
+  on the full validation + test audit (955 / 955 tumors detected).
+- Safety-net overrides on the audit: exactly one (validation `Te-gl_318.jpg` via the retrained
+  branch); zero on test. The existing v4 branch still triggers zero times on val/test.
+- Audit script: `work/validate_v5.py`; cached results: `work/validation_v5.json`.
+- Retrained branch standalone comparison (not used as the primary): validation accuracy
+  95.47% (0 missed tumors, 10 / 74 healthy false alarms), test accuracy 98.01% (0 missed
+  tumors, 4 / 75 healthy false alarms); plain argmax without the 0.18 gate is 98.19% test
+  accuracy with 1 missed tumor.
 
 ### Gatekeeper metrics at threshold 0.95
 
@@ -89,17 +126,20 @@ evaluation sets were never used during training or threshold selection.
 ## Repository layout
 
 - `app.py`, `Home.py`: Streamlit navigation.
-- `Brain_MRI/app.py`: Brain MRI page (gate -> tumor classifier -> explicit result).
+- `Brain_MRI/app.py`: Brain MRI page (gate -> tumor classifier -> TumorSafe safety net ->
+  explicit result).
 - `Brain_MRI/brain_mri_gate.py`: gate architecture/preprocessing (`build_gate`,
   `gate_transform`, `validate_image_file`, `check_brain_mri`).
 - `Brain_MRI/brain_mri_gate.pt`, `Brain_MRI/brain_mri_gate_config.json`: trained gatekeeper
   weights + calibrated configuration.
 - `Brain_MRI/brainscan_core.py`: preprocessing, spatial attention ensemble, TTA,
   Keras-ONNX blending, calibrated decision logic and the TumorSafe safety net
-  (bright-ring cue, dark-rim cue and focal-crop corroboration).
+  (bright-ring cue, dark-rim cue, focal-crop corroboration, and retrained v2 rescue).
+- `Brain_MRI/best_effnet_tumorsafe_v2.pt`, `Brain_MRI/best_resnet_tumorsafe_v2.pt`:
+  retrained TumorSafe v2 checkpoints used by the v5 rescue branch.
 - `Brain_MRI/brainscan_keras_ensemble.onnx`: converted Keras EfficientNet-B0 classifier.
-- `Brain_MRI/model_config.json`: ensemble weights, calibration settings and
-  `tumor_safe_safety_net` thresholds.
+- `Brain_MRI/model_config.json`: ensemble weights, calibration settings,
+  `tumor_safe_safety_net` thresholds and the `retrained_tumor_safe` rescue configuration.
 - `training/train_brain_mri_gate.py`, `training/DATASET_GUIDE.md`: gate training script and
   dataset documentation.
 
